@@ -1,0 +1,679 @@
+use std::path::PathBuf;
+
+use anyhow::{Context, Result};
+use clap::{Parser, Subcommand};
+
+use video_curation::auth::{default_client_secret_path, default_token_path, DEFAULT_SCOPE_FORCE_SSL};
+use video_curation::ffmpeg_ops::{concat_videos, probe_media, render_slide_clip, ConcatClipSpec};
+use video_curation::projects::rgveda::RgvedaRepo;
+use video_curation::srt::{merge_chunk_cues, parse_srt, write_srt, SubtitleChunk};
+use video_curation::youtube_client::{prepend_agent_attribution, Channel, YtVideo};
+
+#[derive(Parser)]
+#[command(name = "video_curation", about = "YouTube Data API v3 & local video repo CLI")]
+struct Cli {
+    #[arg(long, global = true, help = "Path to OAuth client secrets JSON")]
+    client_secret: Option<PathBuf>,
+
+    #[arg(long, global = true, help = "Path to OAuth token JSON")]
+    token_file: Option<PathBuf>,
+
+    #[arg(long, global = true, help = "Path to service account JSON")]
+    service_account: Option<PathBuf>,
+
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Run interactive OAuth 2.0 consent (youtube.force-ssl) and verify channel access
+    Auth,
+    /// Print authenticated channel info
+    Whoami {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect, moderate, and reply to YouTube comments
+    Comments {
+        #[command(subcommand)]
+        action: CommentsCmd,
+    },
+    /// List or upload videos
+    Videos {
+        #[command(subcommand)]
+        action: VideosCmd,
+    },
+    /// List or manage playlists
+    Playlists {
+        #[command(subcommand)]
+        action: PlaylistsCmd,
+    },
+    /// Upload captions/subtitles for a video
+    Captions {
+        #[command(subcommand)]
+        action: CaptionsCmd,
+    },
+    /// Rgveda Kerala style curation project
+    Rgveda {
+        #[arg(long, default_value = "/home/vvasuki/Videos/Rgveda/")]
+        repo_path: PathBuf,
+        #[arg(long, default_value_t = 10)]
+        mandala: u32,
+        #[arg(long)]
+        dry_run: bool,
+        #[command(subcommand)]
+        action: RgvedaCmd,
+    },
+    /// Probe media file duration, dimensions, and audio streams
+    Probe {
+        file: PathBuf,
+    },
+    /// Render a static image slide (with optional TTS audio) into an MP4 clip
+    SlideClip {
+        #[arg(long)]
+        image: PathBuf,
+        #[arg(long)]
+        audio: Option<PathBuf>,
+        #[arg(long)]
+        duration: f64,
+        #[arg(long)]
+        atempo: Option<f64>,
+        #[arg(long, default_value_t = 0)]
+        delay_ms: u64,
+        #[arg(long, default_value_t = 30)]
+        fps: u32,
+        #[arg(long)]
+        output: PathBuf,
+    },
+    /// Normalize orientation/resolution and concatenate clips via FFmpeg
+    Concat {
+        #[arg(long, required = true, help = "Clip spec as PATH or PATH:rot (none|cw90|ccw90|180)")]
+        clip: Vec<String>,
+        #[arg(long, default_value_t = 1280)]
+        width: u32,
+        #[arg(long, default_value_t = 720)]
+        height: u32,
+        #[arg(long, default_value_t = 30)]
+        fps: u32,
+        #[arg(long, default_value_t = 20)]
+        crf: u8,
+        #[arg(long)]
+        output: PathBuf,
+    },
+    /// SRT subtitle utilities (merge chunk JSONs, validate SRT)
+    Srt {
+        #[command(subcommand)]
+        action: SrtCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum SrtCmd {
+    /// Merge per-chunk subtitle JSON files into a single formatted SRT
+    MergeChunks {
+        #[arg(long, required = true)]
+        chunk: Vec<PathBuf>,
+        #[arg(long, default_value_t = 88)]
+        max_chars: usize,
+        #[arg(long, default_value_t = 7.0)]
+        max_dur: f64,
+        #[arg(long, default_value_t = 44)]
+        max_line: usize,
+        #[arg(long)]
+        output: PathBuf,
+    },
+    /// Validate an SRT file and print cue count
+    Validate {
+        file: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum CommentsCmd {
+    /// List comment threads (use --moderation-status heldForReview for awaiting approval)
+    List {
+        #[arg(long, help = "Filter: heldForReview | published | likelySpam")]
+        moderation_status: Option<String>,
+        #[arg(long, help = "Filter by video ID")]
+        video_id: Option<String>,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+        #[arg(long)]
+        json: bool,
+        #[arg(long, help = "Emit Markdown report (prints nothing if 0 comments)")]
+        markdown: bool,
+    },
+    /// Set moderation status of comment(s)
+    Moderate {
+        #[arg(long = "id", required = true)]
+        ids: Vec<String>,
+        #[arg(long, help = "published | rejected | heldForReview")]
+        status: String,
+        #[arg(long)]
+        ban_author: bool,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Reply to a top-level comment
+    Reply {
+        #[arg(long)]
+        parent_id: String,
+        #[arg(long, conflicts_with = "body_file")]
+        body: Option<String>,
+        #[arg(long)]
+        body_file: Option<PathBuf>,
+        #[arg(long)]
+        llm_name: Option<String>,
+        #[arg(long)]
+        prompt: Option<String>,
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum VideosCmd {
+    /// List uploaded videos on the channel
+    List {
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Upload an MP4 file to YouTube
+    Upload {
+        #[arg(long)]
+        file: PathBuf,
+        #[arg(long)]
+        title: String,
+        #[arg(long, conflicts_with = "description_file")]
+        description: Option<String>,
+        #[arg(long)]
+        description_file: Option<PathBuf>,
+        #[arg(long, value_delimiter = ',')]
+        tags: Vec<String>,
+        #[arg(long, default_value = "1")]
+        category_id: String,
+        #[arg(long, default_value = "public")]
+        privacy: String,
+        #[arg(long)]
+        default_audio_language: Option<String>,
+        #[arg(long)]
+        default_language: Option<String>,
+        #[arg(long, conflicts_with = "publish_in_hours", help = "RFC3339 timestamp to schedule publish (forces privacy=private)")]
+        publish_at: Option<String>,
+        #[arg(long, help = "Schedule publish N hours from now (forces privacy=private)")]
+        publish_in_hours: Option<i64>,
+        #[arg(long)]
+        made_for_kids: Option<bool>,
+        #[arg(long, help = "Optionally add uploaded video to this playlist ID")]
+        playlist_id: Option<String>,
+        #[arg(long, help = "Optionally upload this SRT/caption file after upload")]
+        caption_file: Option<PathBuf>,
+        #[arg(long, default_value = "en")]
+        caption_lang: String,
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum PlaylistsCmd {
+    /// List playlists on the channel
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Add a video to a playlist
+    AddVideo {
+        #[arg(long)]
+        playlist_id: String,
+        #[arg(long)]
+        video_id: String,
+        #[arg(long)]
+        position: Option<usize>,
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum CaptionsCmd {
+    /// Upload an SRT/caption track to a video
+    Upload {
+        #[arg(long)]
+        video_id: String,
+        #[arg(long)]
+        file: PathBuf,
+        #[arg(long, default_value = "en")]
+        language: String,
+        #[arg(long, default_value = "")]
+        name: String,
+        #[arg(long)]
+        draft: bool,
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum RgvedaCmd {
+    UploadMandala,
+    SetMandalaPlaylist,
+    UpdateMetadata,
+    UpdatePrivacy,
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let client_secret = cli.client_secret.unwrap_or_else(default_client_secret_path);
+    let token_file = cli
+        .token_file
+        .unwrap_or_else(|| default_token_path(Some(&client_secret)));
+    let sa = cli.service_account.as_deref();
+
+    match cli.command {
+        Commands::Auth => {
+            println!("Client secret: {}", client_secret.display());
+            println!("Token cache:   {}", token_file.display());
+            println!("Scope:         {DEFAULT_SCOPE_FORCE_SSL}");
+            let ch = Channel::connect(sa, Some(&token_file), Some(&client_secret)).await?;
+            println!(
+                "Authorized channel: {} ({}) [id={}]",
+                ch.info.title,
+                ch.info.custom_url.as_deref().unwrap_or(""),
+                ch.info.id
+            );
+        }
+        Commands::Whoami { json } => {
+            let ch = Channel::connect(sa, Some(&token_file), Some(&client_secret)).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&ch.info)?);
+            } else {
+                println!(
+                    "{} ({}) | id={} | subscribers={:?} | videos={:?}",
+                    ch.info.title,
+                    ch.info.custom_url.as_deref().unwrap_or(""),
+                    ch.info.id,
+                    ch.info.subscriber_count,
+                    ch.info.video_count
+                );
+            }
+        }
+        Commands::Comments { action } => {
+            let ch = Channel::connect(sa, Some(&token_file), Some(&client_secret)).await?;
+            match action {
+                CommentsCmd::List {
+                    moderation_status,
+                    video_id,
+                    limit,
+                    json,
+                    markdown,
+                } => {
+                    let items = ch
+                        .list_comment_threads(
+                            moderation_status.as_deref(),
+                            video_id.as_deref(),
+                            limit,
+                        )
+                        .await?;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&items)?);
+                    } else if markdown {
+                        if !items.is_empty() {
+                            println!(
+                                "## {} YouTube comment(s) ({})\n",
+                                items.len(),
+                                moderation_status.as_deref().unwrap_or("all")
+                            );
+                            for (idx, c) in items.iter().enumerate() {
+                                let vid = c.video_id.as_deref().unwrap_or("");
+                                let vtitle = c.video_title.as_deref().unwrap_or(vid);
+                                let author = c.author_display_name.as_deref().unwrap_or("?");
+                                let pub_at = c.published_at.as_deref().unwrap_or("?");
+                                println!("### {}. {} ({})", idx + 1, author, pub_at);
+                                if !vid.is_empty() {
+                                    println!("- **Video:** [{vtitle}](https://www.youtube.com/watch?v={vid})");
+                                }
+                                println!("- **Comment ID:** `{}`", c.comment_id);
+                                if let Some(status) = &c.moderation_status {
+                                    println!("- **Status:** `{status}`");
+                                }
+                                println!();
+                                for line in c.text_original.lines() {
+                                    println!("> {line}");
+                                }
+                                println!();
+                                println!(
+                                    "Approve/reject: `video_curation comments moderate --id {} --status published|rejected`",
+                                    c.comment_id
+                                );
+                                println!();
+                            }
+                        }
+                    } else if items.is_empty() {
+                        println!("No comment threads found.");
+                    } else {
+                        for (idx, c) in items.iter().enumerate() {
+                            println!(
+                                "[{}] id={} | status={} | author={} | video={} ({})",
+                                idx + 1,
+                                c.comment_id,
+                                c.moderation_status.as_deref().unwrap_or("?"),
+                                c.author_display_name.as_deref().unwrap_or("?"),
+                                c.video_title.as_deref().unwrap_or("?"),
+                                c.video_id.as_deref().unwrap_or("?"),
+                            );
+                            println!("    published={}", c.published_at.as_deref().unwrap_or("?"));
+                            println!("    text={}", c.text_original);
+                        }
+                    }
+                }
+                CommentsCmd::Moderate {
+                    ids,
+                    status,
+                    ban_author,
+                    dry_run,
+                } => {
+                    if dry_run {
+                        println!(
+                            "[DRY-RUN] Would set moderation_status={status} (ban_author={ban_author}) on ids={ids:?}"
+                        );
+                    } else {
+                        ch.set_comment_moderation_status(&ids, &status, ban_author)
+                            .await?;
+                        println!("Updated moderation_status={status} for {} comment(s).", ids.len());
+                    }
+                }
+                CommentsCmd::Reply {
+                    parent_id,
+                    body,
+                    body_file,
+                    llm_name,
+                    prompt,
+                    dry_run,
+                } => {
+                    let raw = match (body, body_file) {
+                        (Some(b), _) => b,
+                        (None, Some(path)) => std::fs::read_to_string(&path)
+                            .with_context(|| format!("Reading {}", path.display()))?,
+                        (None, None) => anyhow::bail!("Provide either --body or --body-file"),
+                    };
+                    let text = if llm_name.is_some() || prompt.is_some() {
+                        prepend_agent_attribution(
+                            &raw,
+                            llm_name.as_deref().unwrap_or(""),
+                            prompt.as_deref().unwrap_or(""),
+                        )?
+                    } else {
+                        raw
+                    };
+                    if dry_run {
+                        println!("[DRY-RUN] Would reply to parent_id={parent_id}:\n---\n{text}\n---");
+                    } else {
+                        let inserted = ch.reply_to_comment(&parent_id, &text).await?;
+                        println!("Posted reply id={}", inserted.id.as_deref().unwrap_or("?"));
+                    }
+                }
+            }
+        }
+        Commands::Videos { action } => {
+            let mut ch = Channel::connect(sa, Some(&token_file), Some(&client_secret)).await?;
+            match action {
+                VideosCmd::List { limit, json } => {
+                    ch.set_uploaded_videos().await?;
+                    let vids: Vec<_> = ch.uploaded_vids.into_iter().take(limit).collect();
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&vids)?);
+                    } else {
+                        for v in vids {
+                            println!(
+                                "{} | {} | status={} | privacy={}",
+                                v.id.as_deref().unwrap_or("?"),
+                                v.title.as_deref().unwrap_or("?"),
+                                v.upload_status,
+                                v.privacy
+                            );
+                        }
+                    }
+                }
+                VideosCmd::Upload {
+                    file,
+                    title,
+                    description,
+                    description_file,
+                    tags,
+                    category_id,
+                    privacy,
+                    default_audio_language,
+                    default_language,
+                    publish_at,
+                    publish_in_hours,
+                    made_for_kids,
+                    playlist_id,
+                    caption_file,
+                    caption_lang,
+                    dry_run,
+                } => {
+                    let desc = match (description, description_file) {
+                        (Some(d), _) => Some(d),
+                        (None, Some(path)) => Some(
+                            std::fs::read_to_string(&path)
+                                .with_context(|| format!("Reading {}", path.display()))?,
+                        ),
+                        (None, None) => None,
+                    };
+                    let resolved_publish_at = match (publish_at, publish_in_hours) {
+                        (Some(ts), _) => Some(ts),
+                        (None, Some(hrs)) => {
+                            let dt = chrono::Utc::now() + chrono::Duration::hours(hrs);
+                            Some(dt.to_rfc3339())
+                        }
+                        (None, None) => None,
+                    };
+                    let effective_privacy = if resolved_publish_at.is_some() {
+                        "private".to_string()
+                    } else {
+                        privacy
+                    };
+                    let mut vid = YtVideo {
+                        title: Some(title),
+                        description: desc,
+                        tags: if tags.is_empty() { None } else { Some(tags) },
+                        category_id,
+                        privacy: effective_privacy,
+                        default_audio_language,
+                        default_language,
+                        publish_at: resolved_publish_at,
+                        made_for_kids,
+                        ..Default::default()
+                    };
+                    if dry_run {
+                        println!("[DRY-RUN] Would upload {} as {:?}", file.display(), vid);
+                        if let Some(pid) = &playlist_id {
+                            println!("[DRY-RUN] Would add to playlist {pid}");
+                        }
+                        if let Some(cf) = &caption_file {
+                            println!("[DRY-RUN] Would upload caption {} (lang={caption_lang})", cf.display());
+                        }
+                    } else {
+                        let id = vid.initialize_upload(&ch.hub, &file).await?;
+                        println!("Uploaded video id={id}");
+                        if let Some(pid) = &playlist_id {
+                            let item = ch.add_video_to_playlist(pid, &id, None).await?;
+                            println!("Added to playlist {pid} (item_id={:?})", item.item_id);
+                        }
+                        if let Some(cf) = &caption_file {
+                            let cid = ch.upload_caption(&id, &caption_lang, "", cf, false).await?;
+                            println!("Uploaded caption id={cid} (lang={caption_lang})");
+                        }
+                    }
+                }
+            }
+        }
+        Commands::Playlists { action } => {
+            let mut ch = Channel::connect(sa, Some(&token_file), Some(&client_secret)).await?;
+            match action {
+                PlaylistsCmd::List { json } => {
+                    ch.set_playlists().await?;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&ch.playlists)?);
+                    } else {
+                        for pl in ch.playlists {
+                            println!(
+                                "{} | {} | items={}",
+                                pl.id.as_deref().unwrap_or("?"),
+                                pl.title,
+                                pl.items.len()
+                            );
+                        }
+                    }
+                }
+                PlaylistsCmd::AddVideo {
+                    playlist_id,
+                    video_id,
+                    position,
+                    dry_run,
+                } => {
+                    if dry_run {
+                        println!("[DRY-RUN] Would add video {video_id} to playlist {playlist_id} (position={position:?})");
+                    } else {
+                        let item = ch.add_video_to_playlist(&playlist_id, &video_id, position).await?;
+                        println!("Added video {video_id} to playlist {playlist_id} (item_id={:?})", item.item_id);
+                    }
+                }
+            }
+        }
+        Commands::Captions { action } => {
+            let ch = Channel::connect(sa, Some(&token_file), Some(&client_secret)).await?;
+            match action {
+                CaptionsCmd::Upload {
+                    video_id,
+                    file,
+                    language,
+                    name,
+                    draft,
+                    dry_run,
+                } => {
+                    if dry_run {
+                        println!("[DRY-RUN] Would upload caption {} (lang={language}, draft={draft}) to video {video_id}", file.display());
+                    } else {
+                        let cid = ch.upload_caption(&video_id, &language, &name, &file, draft).await?;
+                        println!("Uploaded caption id={cid}");
+                    }
+                }
+            }
+        }
+        Commands::Rgveda {
+            repo_path,
+            mandala,
+            dry_run,
+            action,
+        } => {
+            let mut ch = Channel::connect(sa, Some(&token_file), Some(&client_secret)).await?;
+            ch.set_uploaded_videos().await?;
+            ch.set_playlists().await?;
+            let repo = RgvedaRepo::new(&[repo_path]);
+            match action {
+                RgvedaCmd::UploadMandala => {
+                    let missing = repo.upload_mandala_videos(mandala, &ch, dry_run).await?;
+                    println!("Missing/processed videos: {missing:?}");
+                }
+                RgvedaCmd::SetMandalaPlaylist => {
+                    if dry_run {
+                        println!("[DRY-RUN] Would update mandala {mandala} playlist.");
+                    } else {
+                        repo.set_mandala_videos_in_playlist(mandala, &ch).await?;
+                        println!("Updated mandala {mandala} playlist.");
+                    }
+                }
+                RgvedaCmd::UpdateMetadata => {
+                    if dry_run {
+                        println!("[DRY-RUN] Would update Rgveda metadata.");
+                    } else {
+                        let n = repo.update_video_metadatas(&ch).await?;
+                        println!("Updated metadata on {n} video(s).");
+                    }
+                }
+                RgvedaCmd::UpdatePrivacy => {
+                    if dry_run {
+                        println!("[DRY-RUN] Would update Rgveda privacy.");
+                    } else {
+                        let n = repo.update_video_privacy(&ch).await?;
+                        println!("Updated privacy on {n} video(s).");
+                    }
+                }
+            }
+        }
+        Commands::Probe { file } => {
+            let info = probe_media(&file)?;
+            println!("{}", serde_json::to_string_pretty(&info)?);
+        }
+        Commands::SlideClip {
+            image,
+            audio,
+            duration,
+            atempo,
+            delay_ms,
+            fps,
+            output,
+        } => {
+            render_slide_clip(
+                &image,
+                audio.as_deref(),
+                duration,
+                atempo,
+                delay_ms,
+                fps,
+                &output,
+            )?;
+            println!("Rendered slide clip: {}", output.display());
+        }
+        Commands::Concat {
+            clip,
+            width,
+            height,
+            fps,
+            crf,
+            output,
+        } => {
+            let specs: Vec<ConcatClipSpec> = clip
+                .iter()
+                .map(|s| ConcatClipSpec::parse(s))
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            concat_videos(&specs, &output, width, height, fps, crf)?;
+            println!("Concatenated {} clip(s) -> {}", specs.len(), output.display());
+        }
+        Commands::Srt { action } => match action {
+            SrtCmd::MergeChunks {
+                chunk,
+                max_chars,
+                max_dur,
+                max_line,
+                output,
+            } => {
+                let mut chunks = Vec::with_capacity(chunk.len());
+                for p in &chunk {
+                    let raw = std::fs::read_to_string(p)
+                        .with_context(|| format!("Reading {}", p.display()))?;
+                    let ch: SubtitleChunk = serde_json::from_str(&raw)
+                        .with_context(|| format!("Parsing JSON {}", p.display()))?;
+                    chunks.push(ch);
+                }
+                let cues = merge_chunk_cues(&chunks, max_chars, max_dur, max_line);
+                write_srt(&output, &cues)?;
+                println!("Wrote {} SRT cue(s) -> {}", cues.len(), output.display());
+            }
+            SrtCmd::Validate { file } => {
+                let raw = std::fs::read_to_string(&file)
+                    .with_context(|| format!("Reading {}", file.display()))?;
+                let cues = parse_srt(&raw)?;
+                println!("Valid SRT: {} cue(s) in {}", cues.len(), file.display());
+            }
+        },
+    }
+
+    Ok(())
+}

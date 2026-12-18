@@ -1,0 +1,32 @@
+[package]
+name = "video_curation"
+version = "0.1.0"
+edition = "2021"
+authors = ["Sanskrit programmers <sanskrit-programmers@googlegroups.com>"]
+description = "Curate local video repositories and manage YouTube channels, playlists, videos, and comment moderation."
+homepage = "https://github.com/sanskrit-coders/video_curation"
+repository = "https://github.com/sanskrit-coders/video_curation"
+license = "MIT"
+readme = "README.md"
+keywords = ["youtube", "video", "curation", "google-api"]
+categories = ["command-line-utilities", "multimedia::video"]
+
+[dependencies]
+anyhow = "1"
+chrono = "0.4"
+clap = { version = "4", features = ["derive"] }
+google-youtube3 = "7.0.0"
+hyper-rustls = { version = "0.27", default-features = false, features = ["http2", "ring", "rustls-native-certs", "native-tokio"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "http2", "tokio"] }
+mime = "0.3"
+rand = "0.9"
+regex = "1"
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["fs", "io-util", "macros", "rt-multi-thread", "time"] }
+yup-oauth2 = { version = "12.1.2", features = ["service-account", "hyper-rustls", "ring"] }
+
+[profile.release]
+lto = true

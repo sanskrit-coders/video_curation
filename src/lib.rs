@@ -1,0 +1,9 @@
+//! Curate local video repositories and manage YouTube channels, playlists, videos, and comments.
+
+pub mod auth;
+pub mod error;
+pub mod ffmpeg_ops;
+pub mod projects;
+pub mod srt;
+pub mod video_repo;
+pub mod youtube_client;

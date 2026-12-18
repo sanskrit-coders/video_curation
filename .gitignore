@@ -1,16 +1,4 @@
-# general things to ignore
-/build/
-dist/
-.pytest_cache/
-*.egg-info/
-*.egg
-*.py[cod]
-__pycache__/
-*.so
+/target/
 *~
-
-# due to using tox and pytest
-.tox
-.cache
-
 *.iml
+Cargo.lock
