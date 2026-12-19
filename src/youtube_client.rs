@@ -232,6 +232,8 @@ impl YtVideo {
                 description: self.description.clone(),
                 tags: self.tags.clone(),
                 category_id: Some(self.category_id.clone()),
+                default_language: self.default_language.clone(),
+                default_audio_language: self.default_audio_language.clone(),
                 ..Default::default()
             }),
             ..Default::default()
@@ -944,6 +946,35 @@ impl Channel {
         uploaded
             .id
             .ok_or_else(|| VideoCurationError::InvalidInput("Caption upload missing id".into()))
+    }
+
+    pub async fn update_caption(
+        &self,
+        caption_id: &str,
+        filepath: &Path,
+        is_draft: Option<bool>,
+    ) -> Result<String> {
+        let req = Caption {
+            id: Some(caption_id.to_string()),
+            snippet: is_draft.map(|d| CaptionSnippet {
+                is_draft: Some(d),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mime_type: mime::Mime = "application/octet-stream"
+            .parse()
+            .map_err(|e| VideoCurationError::InvalidInput(format!("Invalid mime: {e}")))?;
+        let file = std::fs::File::open(filepath)?;
+        let (_, updated) = self
+            .hub
+            .captions()
+            .update(req)
+            .sync(false)
+            .add_scope(DEFAULT_SCOPE_FORCE_SSL)
+            .upload(file, mime_type)
+            .await?;
+        Ok(updated.id.unwrap_or_else(|| caption_id.to_string()))
     }
 }
 

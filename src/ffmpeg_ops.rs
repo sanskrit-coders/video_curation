@@ -1,10 +1,13 @@
 //! FFmpeg/FFprobe wrappers for inspecting media, fixing orientation, rendering slides with TTS audio, and concatenating clips.
 
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::error::{Result, VideoCurationError};
+
+pub const DEFAULT_TARGET_LUFS: f64 = -16.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum RotationFix {
@@ -132,11 +135,98 @@ pub fn probe_media(path: &Path) -> Result<MediaInfo> {
     })
 }
 
+pub fn build_loudnorm_filter_from_json(
+    json_text: &str,
+    target_lufs: f64,
+    duration_secs: Option<f64>,
+) -> Result<Option<String>> {
+    let val: serde_json::Value = serde_json::from_str(json_text)?;
+    let get_str = |k: &str| -> Result<String> {
+        val.get(k)
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .ok_or_else(|| VideoCurationError::ExternalTool(format!("Missing loudnorm field {k:?}")))
+    };
+    let input_i = get_str("input_i")?;
+    let Ok(in_i) = input_i.parse::<f64>() else {
+        return Ok(None);
+    };
+    if !in_i.is_finite() || in_i <= -65.0 {
+        return Ok(None);
+    }
+    let input_tp = get_str("input_tp")?;
+    let input_lra = get_str("input_lra")?;
+    let input_thresh = get_str("input_thresh")?;
+    let target_offset = get_str("target_offset")?;
+    let out_i = val
+        .get("output_i")
+        .and_then(|v| v.as_str())
+        .and_then(|s| s.parse::<f64>().ok());
+    let off_val = target_offset.parse::<f64>().ok();
+
+    // FFmpeg's EBU R128 loudnorm uses a 3s integration window and can emit severely broken
+    // offsets (e.g. output_i = -51 LUFS, offset = +36 dB) on clips shorter than ~3.1s.
+    // Fall back to direct gain + soft limiter (-1.5 dBFS ceiling) for short or anomalous clips.
+    let short_clip = duration_secs.map(|d| d < 3.1).unwrap_or(false);
+    let anomalous = out_i
+        .map(|o| !o.is_finite() || (o - target_lufs).abs() > 5.0)
+        .unwrap_or(false)
+        || off_val
+            .map(|o| !o.is_finite() || o.abs() > 20.0)
+            .unwrap_or(false);
+
+    if short_clip || anomalous {
+        let gain_db = (target_lufs - in_i).clamp(-24.0, 24.0);
+        return Ok(Some(format!(
+            "volume={gain_db:.2}dB,alimiter=limit=0.841:level=false"
+        )));
+    }
+
+    Ok(Some(format!(
+        "loudnorm=I={target_lufs:.1}:TP=-1.5:LRA=11:measured_I={input_i}:measured_TP={input_tp}:measured_LRA={input_lra}:measured_thresh={input_thresh}:offset={target_offset}:linear=true"
+    )))
+}
+
+pub fn measure_loudnorm(path: &Path, target_lufs: f64) -> Result<Option<String>> {
+    let dur = probe_media(path).ok().map(|m| m.duration_secs);
+    let probe_filter = format!("loudnorm=I={target_lufs:.1}:TP=-1.5:LRA=11:print_format=json");
+    let out = Command::new("ffmpeg")
+        .args(["-hide_banner", "-nostats", "-i"])
+        .arg(path)
+        .args(["-af", &probe_filter, "-vn", "-f", "null", "-"])
+        .output()?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(VideoCurationError::ExternalTool(format!(
+            "ffmpeg loudnorm probe failed on {}: {err}",
+            path.display()
+        )));
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let start = stderr.rfind('{').ok_or_else(|| {
+        VideoCurationError::ExternalTool(format!(
+            "Could not find loudnorm JSON output for {}",
+            path.display()
+        ))
+    })?;
+    let end = stderr[start..]
+        .find('}')
+        .map(|off| start + off + 1)
+        .ok_or_else(|| {
+            VideoCurationError::ExternalTool(format!(
+                "Incomplete loudnorm JSON output for {}",
+                path.display()
+            ))
+        })?;
+    build_loudnorm_filter_from_json(&stderr[start..end], target_lufs, dur)
+}
+
 pub fn build_concat_filter_complex(
     clips: &[ConcatClipSpec],
     target_w: u32,
     target_h: u32,
     fps: u32,
+    audio_filters: Option<&[Option<String>]>,
 ) -> Result<String> {
     if clips.is_empty() {
         return Err(VideoCurationError::InvalidInput(
@@ -160,9 +250,14 @@ pub fn build_concat_filter_complex(
         v_parts.push(format!("fps={fps}"));
         v_parts.push("setpts=PTS-STARTPTS".to_string());
         chains.push(format!("[{i}:v]{}[v{i}]", v_parts.join(",")));
-        chains.push(format!(
-            "[{i}:a]aformat=sample_rates=48000:channel_layouts=stereo,asetpts=PTS-STARTPTS[a{i}]"
-        ));
+
+        let mut a_parts = Vec::new();
+        if let Some(af) = audio_filters.and_then(|slice| slice.get(i)).and_then(|opt| opt.as_ref()) {
+            a_parts.push(af.clone());
+        }
+        a_parts.push("aformat=sample_rates=48000:channel_layouts=stereo".to_string());
+        a_parts.push("asetpts=PTS-STARTPTS".to_string());
+        chains.push(format!("[{i}:a]{}[a{i}]", a_parts.join(",")));
         concat_inputs.push_str(&format!("[v{i}][a{i}]"));
     }
     chains.push(format!(
@@ -179,8 +274,31 @@ pub fn concat_videos(
     target_h: u32,
     fps: u32,
     crf: u8,
+    target_lufs: Option<f64>,
 ) -> Result<()> {
-    let filter = build_concat_filter_complex(clips, target_w, target_h, fps)?;
+    let audio_filters: Option<Vec<Option<String>>> = if let Some(lufs) = target_lufs {
+        let mut cache: HashMap<PathBuf, Option<String>> = HashMap::new();
+        let mut filters = Vec::with_capacity(clips.len());
+        for c in clips {
+            if let Some(cached) = cache.get(&c.path) {
+                filters.push(cached.clone());
+            } else {
+                let measured = measure_loudnorm(&c.path, lufs)?;
+                cache.insert(c.path.clone(), measured.clone());
+                filters.push(measured);
+            }
+        }
+        Some(filters)
+    } else {
+        None
+    };
+    let filter = build_concat_filter_complex(
+        clips,
+        target_w,
+        target_h,
+        fps,
+        audio_filters.as_deref(),
+    )?;
     if let Some(parent) = output.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)?;
@@ -216,6 +334,7 @@ pub fn render_slide_clip(
     atempo: Option<f64>,
     delay_ms: u64,
     fps: u32,
+    target_lufs: Option<f64>,
     output: &Path,
 ) -> Result<()> {
     if duration_secs <= 0.0 {
@@ -236,6 +355,11 @@ pub fn render_slide_clip(
 
     if let Some(ap) = audio_path {
         let mut af = Vec::new();
+        if let Some(lufs) = target_lufs {
+            if let Some(ln) = measure_loudnorm(ap, lufs)? {
+                af.push(ln);
+            }
+        }
         if let Some(t) = atempo {
             af.push(format!("atempo={t:.4}"));
         }
@@ -292,6 +416,118 @@ pub fn render_slide_clip(
     Ok(())
 }
 
+/// Detect whether `input` begins with a `RIFF` container header (e.g. Gemini TTS WAV payload
+/// with trailing metadata chunks) rather than raw headerless `s16le` PCM.
+pub fn is_riff_container(input: &Path) -> Result<bool> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(input)?;
+    let mut hdr = [0u8; 4];
+    let n = f.read(&mut hdr)?;
+    Ok(n == 4 && &hdr == b"RIFF")
+}
+
+/// Clean a Gemini TTS `.raw` / `.wav` file into scratch-free `24 kHz` mono `pcm_s16le` WAV
+/// with head/tail silence trimmed and smooth `fade_ms` fade-in/fade-out.
+pub fn clean_tts_audio(
+    input: &Path,
+    output: &Path,
+    fade_ms: u32,
+    silence_db: f64,
+) -> Result<()> {
+    if let Some(parent) = output.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let is_riff = is_riff_container(input)?;
+    let fade_s = (fade_ms as f64) / 1000.0;
+    let af = format!(
+        "silenceremove=start_periods=1:start_threshold={silence_db:.1}dB:detection=peak,\
+         areverse,\
+         silenceremove=start_periods=1:start_threshold={silence_db:.1}dB:detection=peak,\
+         areverse,\
+         afade=t=in:st=0:d={fade_s:.4},\
+         areverse,\
+         afade=t=in:st=0:d={fade_s:.4},\
+         areverse"
+    );
+
+    let tmp = output.with_extension("clean.tmp.wav");
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args(["-y", "-v", "error"]);
+    if !is_riff {
+        cmd.args(["-f", "s16le", "-ar", "24000", "-ac", "1"]);
+    }
+    cmd.arg("-i")
+        .arg(input)
+        .args(["-af", &af, "-ar", "24000", "-ac", "1", "-c:a", "pcm_s16le"])
+        .arg(&tmp);
+
+    let out = cmd.output()?;
+    if !out.status.success() {
+        let _ = std::fs::remove_file(&tmp);
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(VideoCurationError::ExternalTool(format!(
+            "ffmpeg tts-clean failed on {}: {err}",
+            input.display()
+        )));
+    }
+    std::fs::rename(&tmp, output)?;
+    Ok(())
+}
+
+/// Synthesize a gentle, click-free harmonic bell transition chime WAV (`pcm_s16le` mono).
+pub fn generate_chime_wav(output: &Path, duration_secs: f64, sample_rate: u32) -> Result<()> {
+    if duration_secs <= 0.0 || sample_rate == 0 {
+        return Err(VideoCurationError::InvalidInput(
+            "duration_secs and sample_rate must be > 0".into(),
+        ));
+    }
+    if let Some(parent) = output.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+
+    let n_samples = (sample_rate as f64 * duration_secs).round() as usize;
+    let mut pcm = Vec::with_capacity(n_samples * 2);
+    let two_pi = std::f64::consts::TAU;
+
+    for i in 0..n_samples {
+        let t = (i as f64) / (sample_rate as f64);
+        let attack = (t / 0.015).min(1.0) * std::f64::consts::FRAC_PI_2;
+        let mut env = attack.sin() * (-t * 14.0).exp();
+        if t > duration_secs - 0.03 {
+            env *= ((duration_secs - t) / 0.03).max(0.0);
+        }
+        let sig = 0.65 * (two_pi * 783.99 * t).sin() + 0.35 * (two_pi * 1174.66 * t).sin();
+        let sample = (sig * env * 3200.0).clamp(-32767.0, 32767.0).round() as i16;
+        pcm.extend_from_slice(&sample.to_le_bytes());
+    }
+
+    let data_len = pcm.len() as u32;
+    let riff_len = 36u32 + data_len;
+    let byte_rate = sample_rate * 2;
+    let mut wav = Vec::with_capacity(44 + pcm.len());
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&riff_len.to_le_bytes());
+    wav.extend_from_slice(b"WAVE");
+    wav.extend_from_slice(b"fmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+    wav.extend_from_slice(&sample_rate.to_le_bytes());
+    wav.extend_from_slice(&byte_rate.to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes()); // block align
+    wav.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_len.to_le_bytes());
+    wav.extend_from_slice(&pcm);
+
+    std::fs::write(output, wav)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -317,8 +553,43 @@ mod tests {
                 rotation: RotationFix::Ccw90,
             },
         ];
-        let fc = build_concat_filter_complex(&clips, 1280, 720, 30).unwrap();
+        let fc = build_concat_filter_complex(&clips, 1280, 720, 30, None).unwrap();
         assert!(fc.contains("[1:v]transpose=2,scale=1280:720"));
         assert!(fc.contains("[v0][a0][v1][a1]concat=n=2:v=1:a=1[v][a]"));
+    }
+
+    #[test]
+    fn test_loudnorm_json_parse() {
+        let j = r#"{"input_i":"-28.50","input_tp":"-2.10","input_lra":"4.30","input_thresh":"-39.00","output_i":"-16.10","target_offset":"0.50"}"#;
+        let flt = build_loudnorm_filter_from_json(j, -16.0, Some(5.0)).unwrap().unwrap();
+        assert!(flt.contains("loudnorm=I=-16.0:TP=-1.5:LRA=11:measured_I=-28.50"));
+        assert!(flt.contains("linear=true"));
+
+        // Short clip (<3.1s) or anomalous loudnorm pass-1 output falls back to gain+limiter
+        let anomalous = r#"{"input_i":"-17.06","input_tp":"-1.32","input_lra":"0.00","input_thresh":"-27.06","output_i":"-51.94","target_offset":"35.94"}"#;
+        let fb = build_loudnorm_filter_from_json(anomalous, -16.0, Some(2.33)).unwrap().unwrap();
+        assert!(fb.contains("volume=1.06dB,alimiter=limit=0.841"));
+
+        let silent = r#"{"input_i":"-inf","input_tp":"-inf","input_lra":"0.00","input_thresh":"-inf","target_offset":"0.00"}"#;
+        assert!(build_loudnorm_filter_from_json(silent, -16.0, Some(5.0)).unwrap().is_none());
+    }
+
+    #[test]
+    fn test_generate_chime_wav_and_riff_detection() {
+        let dir = std::env::temp_dir();
+        let chime = dir.join("vc_test_chime.wav");
+        generate_chime_wav(&chime, 0.28, 24000).unwrap();
+        assert!(is_riff_container(&chime).unwrap());
+        let bytes = std::fs::read(&chime).unwrap();
+        assert_eq!(&bytes[0..4], b"RIFF");
+        assert_eq!(&bytes[8..12], b"WAVE");
+        let n_samples = (24000f64 * 0.28).round() as usize;
+        assert_eq!(bytes.len(), 44 + n_samples * 2);
+        // Head and tail samples near zero (click-free)
+        let first = i16::from_le_bytes([bytes[44], bytes[45]]);
+        let last = i16::from_le_bytes([bytes[bytes.len() - 2], bytes[bytes.len() - 1]]);
+        assert_eq!(first, 0);
+        assert!(last.abs() < 20);
+        let _ = std::fs::remove_file(&chime);
     }
 }

@@ -4,9 +4,13 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 
 use video_curation::auth::{default_client_secret_path, default_token_path, DEFAULT_SCOPE_FORCE_SSL};
-use video_curation::ffmpeg_ops::{concat_videos, probe_media, render_slide_clip, ConcatClipSpec};
+use video_curation::ffmpeg_ops::{
+    clean_tts_audio, concat_videos, generate_chime_wav, probe_media, render_slide_clip,
+    ConcatClipSpec, DEFAULT_TARGET_LUFS,
+};
 use video_curation::projects::rgveda::RgvedaRepo;
 use video_curation::srt::{merge_chunk_cues, parse_srt, write_srt, SubtitleChunk};
+use video_curation::studio_cdp::{configure_youtube_studio, StudioSetupOptions, DEFAULT_CDP_URL};
 use video_curation::youtube_client::{prepend_agent_attribution, Channel, YtVideo};
 
 #[derive(Parser)]
@@ -83,6 +87,10 @@ enum Commands {
         delay_ms: u64,
         #[arg(long, default_value_t = 30)]
         fps: u32,
+        #[arg(long, default_value_t = DEFAULT_TARGET_LUFS)]
+        target_lufs: f64,
+        #[arg(long)]
+        no_loudnorm: bool,
         #[arg(long)]
         output: PathBuf,
     },
@@ -98,6 +106,10 @@ enum Commands {
         fps: u32,
         #[arg(long, default_value_t = 20)]
         crf: u8,
+        #[arg(long, default_value_t = DEFAULT_TARGET_LUFS)]
+        target_lufs: f64,
+        #[arg(long)]
+        no_loudnorm: bool,
         #[arg(long)]
         output: PathBuf,
     },
@@ -105,6 +117,26 @@ enum Commands {
     Srt {
         #[command(subcommand)]
         action: SrtCmd,
+    },
+    /// Decode Gemini TTS raw/RIFF audio to clean 24kHz mono WAV with fades & silence trim
+    TtsClean {
+        #[arg(long)]
+        input: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(long, default_value_t = 15)]
+        fade_ms: u32,
+        #[arg(long, default_value_t = -42.0)]
+        silence_db: f64,
+    },
+    /// Synthesize a soft harmonic transition chime WAV (click-free 24kHz mono PCM)
+    ChimeWav {
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(long, default_value_t = 0.28)]
+        duration: f64,
+        #[arg(long, default_value_t = 24000)]
+        sample_rate: u32,
     },
 }
 
@@ -181,6 +213,26 @@ enum VideosCmd {
         #[arg(long)]
         json: bool,
     },
+    /// Fetch snippet/status metadata of a video by ID (JSON)
+    Get {
+        #[arg(long)]
+        video_id: String,
+    },
+    /// Update title/description/tags of an existing video (preserving other snippet fields)
+    Update {
+        #[arg(long)]
+        video_id: String,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long, conflicts_with = "description_file")]
+        description: Option<String>,
+        #[arg(long)]
+        description_file: Option<PathBuf>,
+        #[arg(long, value_delimiter = ',')]
+        tags: Option<Vec<String>>,
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Upload an MP4 file to YouTube
     Upload {
         #[arg(long)]
@@ -215,6 +267,21 @@ enum VideosCmd {
         caption_lang: String,
         #[arg(long)]
         dry_run: bool,
+    },
+    /// Post-upload YouTube Studio setup via headless chrome-agent CDP (Hold all comments + end screen)
+    StudioSetup {
+        #[arg(long)]
+        video_id: String,
+        #[arg(long, default_value = "3D5bz6DAuXo")]
+        import_from: String,
+        #[arg(long, default_value = "", help = "Fallback playlist title (e.g. 'tenkalai vaDakalai') on aspect-ratio mismatch")]
+        playlist_name: String,
+        #[arg(long)]
+        replace_existing: bool,
+        #[arg(long)]
+        keep_headed: bool,
+        #[arg(long, default_value = DEFAULT_CDP_URL)]
+        cdp_url: String,
     },
 }
 
@@ -252,6 +319,17 @@ enum CaptionsCmd {
         name: String,
         #[arg(long)]
         draft: bool,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Update/replace an existing caption track by caption ID
+    Update {
+        #[arg(long)]
+        caption_id: String,
+        #[arg(long)]
+        file: PathBuf,
+        #[arg(long)]
+        draft: Option<bool>,
         #[arg(long)]
         dry_run: bool,
     },
@@ -419,6 +497,28 @@ async fn main() -> Result<()> {
                 }
             }
         }
+        Commands::Videos {
+            action:
+                VideosCmd::StudioSetup {
+                    video_id,
+                    import_from,
+                    playlist_name,
+                    replace_existing,
+                    keep_headed,
+                    cdp_url,
+                },
+        } => {
+            let res = configure_youtube_studio(&StudioSetupOptions {
+                video_id,
+                import_from,
+                playlist_name,
+                replace_existing,
+                keep_headed,
+                cdp_url,
+            })
+            .await?;
+            println!("{}", serde_json::to_string_pretty(&res)?);
+        }
         Commands::Videos { action } => {
             let mut ch = Channel::connect(sa, Some(&token_file), Some(&client_secret)).await?;
             match action {
@@ -437,6 +537,42 @@ async fn main() -> Result<()> {
                                 v.privacy
                             );
                         }
+                    }
+                }
+                VideosCmd::Get { video_id } => {
+                    let vid = YtVideo::from_id(&ch.hub, &video_id).await?;
+                    println!("{}", serde_json::to_string_pretty(&vid)?);
+                }
+                VideosCmd::Update {
+                    video_id,
+                    title,
+                    description,
+                    description_file,
+                    tags,
+                    dry_run,
+                } => {
+                    let mut vid = YtVideo::from_id(&ch.hub, &video_id).await?;
+                    if let Some(t) = title {
+                        vid.title = Some(t);
+                    }
+                    match (description, description_file) {
+                        (Some(d), _) => vid.description = Some(d),
+                        (None, Some(path)) => {
+                            vid.description = Some(
+                                std::fs::read_to_string(&path)
+                                    .with_context(|| format!("Reading {}", path.display()))?,
+                            );
+                        }
+                        (None, None) => {}
+                    }
+                    if let Some(t) = tags {
+                        vid.tags = if t.is_empty() { None } else { Some(t) };
+                    }
+                    if dry_run {
+                        println!("[DRY-RUN] Would update {video_id} -> {}", serde_json::to_string_pretty(&vid)?);
+                    } else {
+                        let updated = vid.sync_metadata_to_youtube(&ch.hub).await?;
+                        println!("Updated video id={} title={:?}", updated.id.as_deref().unwrap_or(&video_id), updated.snippet.and_then(|s| s.title));
                     }
                 }
                 VideosCmd::Upload {
@@ -511,6 +647,7 @@ async fn main() -> Result<()> {
                         }
                     }
                 }
+                VideosCmd::StudioSetup { .. } => unreachable!(),
             }
         }
         Commands::Playlists { action } => {
@@ -562,6 +699,19 @@ async fn main() -> Result<()> {
                     } else {
                         let cid = ch.upload_caption(&video_id, &language, &name, &file, draft).await?;
                         println!("Uploaded caption id={cid}");
+                    }
+                }
+                CaptionsCmd::Update {
+                    caption_id,
+                    file,
+                    draft,
+                    dry_run,
+                } => {
+                    if dry_run {
+                        println!("[DRY-RUN] Would update caption {caption_id} from {} (draft={draft:?})", file.display());
+                    } else {
+                        let cid = ch.update_caption(&caption_id, &file, draft).await?;
+                        println!("Updated caption id={cid}");
                     }
                 }
             }
@@ -618,6 +768,8 @@ async fn main() -> Result<()> {
             atempo,
             delay_ms,
             fps,
+            target_lufs,
+            no_loudnorm,
             output,
         } => {
             render_slide_clip(
@@ -627,6 +779,7 @@ async fn main() -> Result<()> {
                 atempo,
                 delay_ms,
                 fps,
+                if no_loudnorm { None } else { Some(target_lufs) },
                 &output,
             )?;
             println!("Rendered slide clip: {}", output.display());
@@ -637,13 +790,23 @@ async fn main() -> Result<()> {
             height,
             fps,
             crf,
+            target_lufs,
+            no_loudnorm,
             output,
         } => {
             let specs: Vec<ConcatClipSpec> = clip
                 .iter()
                 .map(|s| ConcatClipSpec::parse(s))
                 .collect::<std::result::Result<Vec<_>, _>>()?;
-            concat_videos(&specs, &output, width, height, fps, crf)?;
+            concat_videos(
+                &specs,
+                &output,
+                width,
+                height,
+                fps,
+                crf,
+                if no_loudnorm { None } else { Some(target_lufs) },
+            )?;
             println!("Concatenated {} clip(s) -> {}", specs.len(), output.display());
         }
         Commands::Srt { action } => match action {
@@ -673,6 +836,23 @@ async fn main() -> Result<()> {
                 println!("Valid SRT: {} cue(s) in {}", cues.len(), file.display());
             }
         },
+        Commands::TtsClean {
+            input,
+            output,
+            fade_ms,
+            silence_db,
+        } => {
+            clean_tts_audio(&input, &output, fade_ms, silence_db)?;
+            println!("Cleaned TTS WAV -> {}", output.display());
+        }
+        Commands::ChimeWav {
+            output,
+            duration,
+            sample_rate,
+        } => {
+            generate_chime_wav(&output, duration, sample_rate)?;
+            println!("Generated chime WAV -> {}", output.display());
+        }
     }
 
     Ok(())
