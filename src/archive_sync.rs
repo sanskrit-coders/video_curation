@@ -73,6 +73,15 @@ impl YtMapRow {
             .unwrap_or("no-playlist")
     }
 
+    pub fn archive_date(&self) -> &str {
+        let base = self.archive_file.rsplit('/').next().unwrap_or("");
+        if base.len() >= 11 && base.as_bytes()[10] == b'_' {
+            &base[..10]
+        } else {
+            ""
+        }
+    }
+
     pub fn needs_upgrade(&self, target_source: &str) -> bool {
         if self.yt_id.is_empty() || self.archive_file.is_empty() {
             return false;
@@ -152,7 +161,7 @@ pub fn run_archive_upgrade(opts: &UpgradeOptions) -> Result<UpgradeSummary> {
     };
     let target_source = format!("yt-dlp-{}p+ia-{}", opts.target_res, opts.item);
 
-    let indices: Vec<usize> = rows
+    let mut indices: Vec<usize> = rows
         .iter()
         .enumerate()
         .filter(|(_, r)| r.needs_upgrade(&target_source))
@@ -164,6 +173,13 @@ pub fn run_archive_upgrade(opts: &UpgradeOptions) -> Result<UpgradeSummary> {
         })
         .map(|(i, _)| i)
         .collect();
+
+    indices.sort_by(|&a, &b| {
+        rows[b]
+            .archive_date()
+            .cmp(rows[a].archive_date())
+            .then_with(|| rows[a].yt_id.cmp(&rows[b].yt_id))
+    });
 
     let selected: Vec<usize> = if opts.limit > 0 {
         indices.into_iter().take(opts.limit).collect()
@@ -228,13 +244,17 @@ pub fn run_archive_upgrade(opts: &UpgradeOptions) -> Result<UpgradeSummary> {
         let dl = cmd.output()?;
         if !dl.status.success() || !local_mp4.exists() {
             let err_tail = String::from_utf8_lossy(&dl.stderr);
+            let msg = err_tail.lines().last().unwrap_or("unknown error");
             eprintln!(
-                "[{}/{}] FAIL download {yt_id} ({archive_file}): {}",
+                "[{}/{}] FAIL download {yt_id} ({archive_file}): {msg}",
                 pos + 1,
                 selected.len(),
-                err_tail.lines().last().unwrap_or("unknown error")
             );
             summary.failed += 1;
+            if err_tail.contains("Sign in to confirm you") || err_tail.contains("rate-limited") {
+                eprintln!("Stopping pass early on YouTube bot-wall / rate-limit.");
+                break;
+            }
             continue;
         }
 
@@ -319,6 +339,7 @@ mod tests {
         let row = YtMapRow::from_tsv_line(line).unwrap();
         assert_eq!(row.yt_id, "ODAX0RNLjRo");
         assert_eq!(row.archive_dir(), "tantrAmsha-parichayaH");
+        assert_eq!(row.archive_date(), "2026-11-08");
         assert!(row.needs_upgrade(TARGET_720P_SOURCE));
         assert_eq!(row.to_tsv_line(), line);
 
