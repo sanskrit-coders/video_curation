@@ -1,5 +1,6 @@
 //! Curate local video repositories and manage YouTube channels, playlists, videos, and comments.
 
+pub mod archive_sync;
 pub mod auth;
 pub mod error;
 pub mod ffmpeg_ops;

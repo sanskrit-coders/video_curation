@@ -3,6 +3,10 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 
+use video_curation::archive_sync::{
+    default_cookies_path, default_yt_map_path, run_archive_upgrade, UpgradeOptions,
+    DEFAULT_ARCHIVE_ITEM,
+};
 use video_curation::auth::{default_client_secret_path, default_token_path, DEFAULT_SCOPE_FORCE_SSL};
 use video_curation::ffmpeg_ops::{
     adb_record_screen, clean_tts_audio, concat_videos, generate_chime_wav, probe_media,
@@ -182,6 +186,29 @@ enum Commands {
         crf: u8,
         #[arg(long)]
         output: PathBuf,
+    },
+    /// Upgrade legacy 144p archive.org videos in yt-map.tsv to legible 720p-class MP4s
+    ArchiveUpgrade {
+        #[arg(long)]
+        map_path: Option<PathBuf>,
+        #[arg(long, default_value = DEFAULT_ARCHIVE_ITEM)]
+        item: String,
+        #[arg(long, help = "Regex matching playlist dir prefix in archive_file")]
+        dir_filter: Option<String>,
+        #[arg(long, default_value_t = 720)]
+        target_res: u32,
+        #[arg(long)]
+        cookies: Option<PathBuf>,
+        #[arg(long, default_value = "/tmp/opencode/yt_upgrade_stage")]
+        stage_dir: PathBuf,
+        #[arg(long, default_value_t = 0)]
+        limit: usize,
+        #[arg(long, default_value_t = 1)]
+        sleep_requests: u32,
+        #[arg(long)]
+        sync_map: bool,
+        #[arg(long)]
+        dry_run: bool,
     },
 }
 
@@ -948,6 +975,35 @@ async fn main() -> Result<()> {
                 crf,
             )?;
             println!("Rendered redacted overlay -> {}", output.display());
+        }
+        Commands::ArchiveUpgrade {
+            map_path,
+            item,
+            dir_filter,
+            target_res,
+            cookies,
+            stage_dir,
+            limit,
+            sleep_requests,
+            sync_map,
+            dry_run,
+        } => {
+            let summary = run_archive_upgrade(&UpgradeOptions {
+                map_path: map_path.unwrap_or_else(default_yt_map_path),
+                item,
+                dir_filter,
+                target_res,
+                cookies: Some(cookies.unwrap_or_else(default_cookies_path)),
+                stage_dir,
+                limit,
+                sleep_requests,
+                sync_map,
+                dry_run,
+            })?;
+            println!(
+                "Archive upgrade summary: candidates={}, upgraded={}, failed={}",
+                summary.candidates, summary.upgraded, summary.failed
+            );
         }
     }
 
