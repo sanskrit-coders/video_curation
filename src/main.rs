@@ -5,8 +5,9 @@ use clap::{Parser, Subcommand};
 
 use video_curation::auth::{default_client_secret_path, default_token_path, DEFAULT_SCOPE_FORCE_SSL};
 use video_curation::ffmpeg_ops::{
-    clean_tts_audio, concat_videos, generate_chime_wav, probe_media, render_slide_clip,
-    ConcatClipSpec, DEFAULT_TARGET_LUFS,
+    adb_record_screen, clean_tts_audio, concat_videos, generate_chime_wav, probe_media,
+    render_redacted_overlay, render_slide_clip, AdbScrollStep, ConcatClipSpec, RedactRect,
+    DEFAULT_TARGET_LUFS,
 };
 use video_curation::projects::rgveda::RgvedaRepo;
 use video_curation::srt::{merge_chunk_cues, parse_srt, write_srt, SubtitleChunk};
@@ -137,6 +138,50 @@ enum Commands {
         duration: f64,
         #[arg(long, default_value_t = 24000)]
         sample_rate: u32,
+    },
+    /// Record an unlocked Android phone screen via ADB with optional scroll steps
+    PhoneRecord {
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(long, default_value_t = 2000)]
+        initial_pause_ms: u64,
+        #[arg(long, help = "Scroll step as x1,y1,x2,y2,swipe_ms,pause_ms")]
+        scroll: Vec<String>,
+        #[arg(long, default_value_t = 30)]
+        time_limit: u32,
+        #[arg(long, default_value_t = 8000000)]
+        bit_rate: u32,
+        #[arg(long)]
+        stay_awake: bool,
+    },
+    /// Crop/redact a phone recording with timed boxes and composite onto an optional 1280x720 panel
+    RedactOverlay {
+        #[arg(long)]
+        input: PathBuf,
+        #[arg(long)]
+        start: Option<f64>,
+        #[arg(long)]
+        duration: Option<f64>,
+        #[arg(long)]
+        crop: Option<String>,
+        #[arg(long, help = "Redaction rect as X,Y,W,H[@START..END][:COLOR]")]
+        redact: Vec<String>,
+        #[arg(long)]
+        panel_image: Option<PathBuf>,
+        #[arg(long, default_value_t = 338)]
+        overlay_w: u32,
+        #[arg(long, default_value_t = 640)]
+        overlay_h: u32,
+        #[arg(long, default_value_t = 90)]
+        overlay_x: u32,
+        #[arg(long, default_value_t = 40)]
+        overlay_y: u32,
+        #[arg(long, default_value_t = 30)]
+        fps: u32,
+        #[arg(long, default_value_t = 18)]
+        crf: u8,
+        #[arg(long)]
+        output: PathBuf,
     },
 }
 
@@ -852,6 +897,57 @@ async fn main() -> Result<()> {
         } => {
             generate_chime_wav(&output, duration, sample_rate)?;
             println!("Generated chime WAV -> {}", output.display());
+        }
+        Commands::PhoneRecord {
+            output,
+            initial_pause_ms,
+            scroll,
+            time_limit,
+            bit_rate,
+            stay_awake,
+        } => {
+            let steps: Vec<AdbScrollStep> = scroll
+                .iter()
+                .map(|s| AdbScrollStep::parse(s))
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            adb_record_screen(&output, initial_pause_ms, &steps, time_limit, bit_rate, stay_awake)?;
+            println!("Recorded phone screen -> {}", output.display());
+        }
+        Commands::RedactOverlay {
+            input,
+            start,
+            duration,
+            crop,
+            redact,
+            panel_image,
+            overlay_w,
+            overlay_h,
+            overlay_x,
+            overlay_y,
+            fps,
+            crf,
+            output,
+        } => {
+            let rects: Vec<RedactRect> = redact
+                .iter()
+                .map(|s| RedactRect::parse(s))
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            render_redacted_overlay(
+                &input,
+                &output,
+                start,
+                duration,
+                crop.as_deref(),
+                &rects,
+                panel_image.as_deref(),
+                overlay_w,
+                overlay_h,
+                overlay_x,
+                overlay_y,
+                fps,
+                crf,
+            )?;
+            println!("Rendered redacted overlay -> {}", output.display());
         }
     }
 

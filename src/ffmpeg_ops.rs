@@ -528,6 +528,317 @@ pub fn generate_chime_wav(output: &Path, duration_secs: f64, sample_rate: u32) -
     Ok(())
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct RedactRect {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+    pub start_secs: Option<f64>,
+    pub end_secs: Option<f64>,
+    pub color: String,
+}
+
+impl RedactRect {
+    /// Parse `X,Y,W,H[@START..END][:COLOR]` (e.g. `220,18,540,124:0xFFFFFF` or `310,795,460,100@0..1.35`).
+    pub fn parse(spec: &str) -> Result<Self> {
+        let s = spec.trim();
+        let (head_time, color) = match s.rsplit_once(':') {
+            Some((left, col)) if !col.is_empty() && !col.contains(',') => (left, col.to_string()),
+            _ => (s, "0xFFFFFF".to_string()),
+        };
+        let (coords_str, start_secs, end_secs) = match head_time.split_once('@') {
+            Some((coords, range)) => {
+                let (a, b) = range.split_once("..").ok_or_else(|| {
+                    VideoCurationError::InvalidInput(format!(
+                        "Invalid redact time range {range:?} (expected @START..END)"
+                    ))
+                })?;
+                let st: f64 = a.trim().parse().map_err(|_| {
+                    VideoCurationError::InvalidInput(format!("Invalid start time {a:?}"))
+                })?;
+                let en: f64 = b.trim().parse().map_err(|_| {
+                    VideoCurationError::InvalidInput(format!("Invalid end time {b:?}"))
+                })?;
+                (coords, Some(st), Some(en))
+            }
+            None => (head_time, None, None),
+        };
+        let nums: Vec<u32> = coords_str
+            .split(',')
+            .map(|p| {
+                p.trim().parse::<u32>().map_err(|_| {
+                    VideoCurationError::InvalidInput(format!(
+                        "Invalid redact coordinate {p:?} in {spec:?}"
+                    ))
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        if nums.len() != 4 {
+            return Err(VideoCurationError::InvalidInput(format!(
+                "Redact spec {spec:?} must have 4 coordinates X,Y,W,H"
+            )));
+        }
+        Ok(Self {
+            x: nums[0],
+            y: nums[1],
+            w: nums[2],
+            h: nums[3],
+            start_secs,
+            end_secs,
+            color,
+        })
+    }
+
+    pub fn ffmpeg_drawbox(&self) -> String {
+        let mut s = format!(
+            "drawbox=x={}:y={}:w={}:h={}:color={}@1.0:t=fill",
+            self.x, self.y, self.w, self.h, self.color
+        );
+        if let (Some(a), Some(b)) = (self.start_secs, self.end_secs) {
+            s.push_str(&format!(":enable='between(t,{a:.3},{b:.3})'"));
+        }
+        s
+    }
+}
+
+pub fn build_redact_overlay_filter(
+    start_secs: Option<f64>,
+    duration_secs: Option<f64>,
+    crop: Option<&str>,
+    redacts: &[RedactRect],
+    has_panel: bool,
+    overlay_w: u32,
+    overlay_h: u32,
+    overlay_x: u32,
+    overlay_y: u32,
+    fps: u32,
+) -> String {
+    let mut parts = Vec::new();
+    match (start_secs, duration_secs) {
+        (Some(s), Some(d)) => parts.push(format!("trim={s:.3}:{:.3},setpts=PTS-STARTPTS", s + d)),
+        (None, Some(d)) => parts.push(format!("trim=0:{d:.3},setpts=PTS-STARTPTS")),
+        (Some(s), None) => parts.push(format!("trim=start={s:.3},setpts=PTS-STARTPTS")),
+        (None, None) => parts.push("setpts=PTS-STARTPTS".to_string()),
+    }
+    if let Some(c) = crop {
+        parts.push(format!("crop={c}"));
+    }
+    for r in redacts {
+        parts.push(r.ffmpeg_drawbox());
+    }
+    parts.push(format!("scale={overlay_w}:{overlay_h}:flags=lanczos"));
+    parts.push(format!("fps={fps}"));
+    parts.push("format=yuv420p".to_string());
+    if has_panel {
+        format!(
+            "[0:v]{}[ph];[1:v][ph]overlay={overlay_x}:{overlay_y}:shortest=1[v]",
+            parts.join(",")
+        )
+    } else {
+        format!("[0:v]{}[v]", parts.join(","))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_redacted_overlay(
+    input: &Path,
+    output: &Path,
+    start_secs: Option<f64>,
+    duration_secs: Option<f64>,
+    crop: Option<&str>,
+    redacts: &[RedactRect],
+    panel_image: Option<&Path>,
+    overlay_w: u32,
+    overlay_h: u32,
+    overlay_x: u32,
+    overlay_y: u32,
+    fps: u32,
+    crf: u8,
+) -> Result<()> {
+    let info = probe_media(input)?;
+    let dur = duration_secs.unwrap_or_else(|| {
+        (info.duration_secs - start_secs.unwrap_or(0.0)).max(0.1)
+    });
+    let dur_str = format!("{dur:.3}");
+    let fc = build_redact_overlay_filter(
+        start_secs,
+        duration_secs,
+        crop,
+        redacts,
+        panel_image.is_some(),
+        overlay_w,
+        overlay_h,
+        overlay_x,
+        overlay_y,
+        fps,
+    );
+    if let Some(parent) = output.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args(["-y", "-v", "error", "-i"]).arg(input);
+    let audio_idx = if let Some(panel) = panel_image {
+        cmd.args(["-loop", "1", "-t", &dur_str, "-i"]).arg(panel);
+        2usize
+    } else {
+        1usize
+    };
+    cmd.args(["-f", "lavfi", "-t", &dur_str, "-i", "anullsrc=channel_layout=stereo:sample_rate=48000"])
+        .args(["-filter_complex", &fc])
+        .args(["-map", "[v]", "-map", &format!("{audio_idx}:a")])
+        .args(["-c:v", "libx264", "-preset", "medium", "-crf", &crf.to_string(), "-pix_fmt", "yuv420p"])
+        .args(["-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "192k", "-shortest"])
+        .arg(output);
+
+    let out = cmd.output()?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(VideoCurationError::ExternalTool(format!(
+            "ffmpeg redact-overlay failed: {err}"
+        )));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdbScrollStep {
+    pub x1: u32,
+    pub y1: u32,
+    pub x2: u32,
+    pub y2: u32,
+    pub swipe_ms: u32,
+    pub pause_ms: u64,
+}
+
+impl AdbScrollStep {
+    /// Parse `X1,Y1,X2,Y2,SWIPE_MS,PAUSE_MS` (e.g. `540,1750,540,750,700,3000`).
+    pub fn parse(spec: &str) -> Result<Self> {
+        let parts: Vec<u64> = spec
+            .split(',')
+            .map(|p| {
+                p.trim().parse::<u64>().map_err(|_| {
+                    VideoCurationError::InvalidInput(format!(
+                        "Invalid scroll step value {p:?} in {spec:?}"
+                    ))
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        if parts.len() != 6 {
+            return Err(VideoCurationError::InvalidInput(format!(
+                "Scroll step {spec:?} must have 6 comma-separated integers: x1,y1,x2,y2,swipe_ms,pause_ms"
+            )));
+        }
+        Ok(Self {
+            x1: parts[0] as u32,
+            y1: parts[1] as u32,
+            x2: parts[2] as u32,
+            y2: parts[3] as u32,
+            swipe_ms: parts[4] as u32,
+            pause_ms: parts[5],
+        })
+    }
+}
+
+/// Record an unlocked Android screen via `adb shell screenrecord` with optional smooth scroll steps,
+/// refusing to record if keyguard/lockscreen is active, then pull to `output` and clean up remote temp.
+pub fn adb_record_screen(
+    output: &Path,
+    initial_pause_ms: u64,
+    scrolls: &[AdbScrollStep],
+    time_limit_secs: u32,
+    bit_rate: u32,
+    stay_awake: bool,
+) -> Result<()> {
+    let devs = Command::new("adb").arg("devices").output()?;
+    let devs_txt = String::from_utf8_lossy(&devs.stdout);
+    if !devs_txt.lines().skip(1).any(|l| l.trim_end().ends_with("\tdevice")) {
+        return Err(VideoCurationError::ExternalTool(
+            "No authorized Android device in `adb devices`".into(),
+        ));
+    }
+
+    let win = Command::new("adb")
+        .args(["shell", "dumpsys window policy"])
+        .output()?;
+    let win_txt = String::from_utf8_lossy(&win.stdout);
+    if win_txt.contains("showing=true") || win_txt.contains("mDreamingLockscreen=true") {
+        return Err(VideoCurationError::InvalidInput(
+            "Phone screen appears locked; unlock the device before recording".into(),
+        ));
+    }
+
+    if let Some(parent) = output.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    if stay_awake {
+        let _ = Command::new("adb").args(["shell", "svc power stayon usb"]).status();
+    }
+
+    let remote = "/sdcard/Download/vc_phone_record.mp4";
+    let _ = Command::new("adb").args(["shell", "rm", "-f", remote]).status();
+    let rec_cmd = format!(
+        "nohup screenrecord --bit-rate {bit_rate} --time-limit {time_limit_secs} '{remote}' >/dev/null 2>&1 &"
+    );
+    let st = Command::new("adb").args(["shell", &rec_cmd]).status()?;
+    if !st.success() {
+        if stay_awake {
+            let _ = Command::new("adb").args(["shell", "svc power stayon false"]).status();
+        }
+        return Err(VideoCurationError::ExternalTool(
+            "Failed to start adb shell screenrecord".into(),
+        ));
+    }
+
+    if initial_pause_ms > 0 {
+        std::thread::sleep(std::time::Duration::from_millis(initial_pause_ms));
+    }
+    for s in scrolls {
+        let _ = Command::new("adb")
+            .args([
+                "shell",
+                "input",
+                "swipe",
+                &s.x1.to_string(),
+                &s.y1.to_string(),
+                &s.x2.to_string(),
+                &s.y2.to_string(),
+                &s.swipe_ms.to_string(),
+            ])
+            .status();
+        if s.pause_ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(s.pause_ms));
+        }
+    }
+
+    let _ = Command::new("adb")
+        .args(["shell", "pkill -INT screenrecord || true"])
+        .status();
+    std::thread::sleep(std::time::Duration::from_secs(2));
+
+    let pull = Command::new("adb")
+        .arg("pull")
+        .arg(remote)
+        .arg(output)
+        .output()?;
+    let _ = Command::new("adb").args(["shell", "rm", "-f", remote]).status();
+    if stay_awake {
+        let _ = Command::new("adb").args(["shell", "svc power stayon false"]).status();
+    }
+    if !pull.status.success() {
+        let err = String::from_utf8_lossy(&pull.stderr);
+        return Err(VideoCurationError::ExternalTool(format!(
+            "adb pull failed: {err}"
+        )));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -591,5 +902,37 @@ mod tests {
         assert_eq!(first, 0);
         assert!(last.abs() < 20);
         let _ = std::fs::remove_file(&chime);
+    }
+
+    #[test]
+    fn test_redact_rect_and_overlay_filter() {
+        let r1 = RedactRect::parse("220,18,540,124:0xFFFFFF").unwrap();
+        assert_eq!(
+            r1.ffmpeg_drawbox(),
+            "drawbox=x=220:y=18:w=540:h=124:color=0xFFFFFF@1.0:t=fill"
+        );
+        let r2 = RedactRect::parse("310,795,460,100@0..1.35").unwrap();
+        assert_eq!(
+            r2.ffmpeg_drawbox(),
+            "drawbox=x=310:y=795:w=460:h=100:color=0xFFFFFF@1.0:t=fill:enable='between(t,0.000,1.350)'"
+        );
+        let fc = build_redact_overlay_filter(
+            None,
+            Some(8.0),
+            Some("1080:2050:0:200"),
+            &[r1, r2],
+            true,
+            338,
+            640,
+            90,
+            40,
+            30,
+        );
+        assert!(fc.contains("crop=1080:2050:0:200"));
+        assert!(fc.contains("[1:v][ph]overlay=90:40:shortest=1[v]"));
+
+        let st = AdbScrollStep::parse("540,1750,540,750,700,3000").unwrap();
+        assert_eq!(st.swipe_ms, 700);
+        assert_eq!(st.pause_ms, 3000);
     }
 }
