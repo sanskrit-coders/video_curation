@@ -29,10 +29,13 @@ cargo run --release -- comments list --moderation-status heldForReview --limit 5
 cargo run --release -- comments moderate --id <COMMENT_ID> --status published --dry-run
 cargo run --release -- comments reply --parent-id <COMMENT_ID> --body-file reply.md --llm-name "<LLM>" --prompt "<PROMPT>" --dry-run
 
-# Local video & subtitle utilities (probe, slides, orientation-fix concat, SRT)
+# Local video & subtitle utilities (probe, slides, orientation-fix concat, SRT, Gemini TTS & slide-deck builder)
 cargo run --release -- probe video.mp4
-cargo run --release -- slide-clip --image slide.png --audio tts.wav --duration 10.0 --atempo 1.25 --delay-ms 100 --output slide.mp4
+cargo run --release -- tts-gen --text "सत्यं वद, धर्मं चर।" --with-chime --output intro.wav
+cargo run --release -- slide-clip --image slide.png --audio intro.wav --duration 10.0 --atempo 1.25 --delay-ms 100 --output slide.mp4
 cargo run --release -- concat --clip intro.mp4 --clip sideways.mp4:ccw90 --clip outro.mp4 --output merged.mp4
+cargo run --release -- deck-build --manifest deck.json --work-dir /tmp/opencode/deck --output merged.mp4 --srt merged.en.srt
+cargo run --release -- audio-audit --input merged.mp4
 cargo run --release -- srt merge-chunks --chunk c1.json --chunk c2.json --output merged.en.srt
 cargo run --release -- srt validate merged.en.srt
 ```

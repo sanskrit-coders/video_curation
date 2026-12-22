@@ -252,10 +252,24 @@ impl YtVideo {
             .id
             .as_deref()
             .ok_or_else(|| VideoCurationError::InvalidInput("YtVideo has no id".into()))?;
+        let parsed_publish_at = self
+            .publish_at
+            .as_deref()
+            .map(chrono::DateTime::parse_from_rfc3339)
+            .transpose()
+            .map_err(|e| VideoCurationError::InvalidInput(format!("Invalid publish_at RFC3339: {e}")))?
+            .map(|dt| dt.with_timezone(&chrono::Utc));
+        let privacy_status = if parsed_publish_at.is_some() {
+            "private".to_string()
+        } else {
+            self.privacy.clone()
+        };
         let req = ApiVideo {
             id: Some(id.to_string()),
             status: Some(VideoStatus {
-                privacy_status: Some(self.privacy.clone()),
+                privacy_status: Some(privacy_status),
+                publish_at: parsed_publish_at,
+                self_declared_made_for_kids: self.made_for_kids,
                 ..Default::default()
             }),
             ..Default::default()

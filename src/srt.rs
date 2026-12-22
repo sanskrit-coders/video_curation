@@ -137,6 +137,15 @@ fn split_keeping_punct(re: &Regex, text: &str) -> Vec<String> {
         // Keep punctuation character (first char of match) with left segment.
         let split_at = text[m.start()..].chars().next().map(|c| m.start() + c.len_utf8()).unwrap_or(m.start());
         let seg = text[last..split_at].trim();
+        // Do not split on leading numbering like "1. " or "2. " or abbreviations like "cf. ".
+        let is_short_num_or_abbr = seg.ends_with('.')
+            && (seg.len() <= 4 && seg[..seg.len() - 1].chars().all(|c| c.is_ascii_digit())
+                || seg.eq_ignore_ascii_case("cf.")
+                || seg.eq_ignore_ascii_case("e.g.")
+                || seg.eq_ignore_ascii_case("i.e."));
+        if is_short_num_or_abbr {
+            continue;
+        }
         if !seg.is_empty() {
             out.push(seg.to_string());
         }
@@ -335,6 +344,16 @@ mod tests {
         }
         let long_w = wrap_two_lines("May Bhagavan grant them wisdom and may Shudra bhagavatas obtain their rightful entitlement.", 44);
         assert!(long_w.contains("entitlement."));
+
+        let numbered = split_long_cue(
+            0.0,
+            12.0,
+            "1. Ahobila Matha aitihya from upanyasas: given to Kidambi Achchan by Ramanuja and recovered later.",
+            85,
+            7.0,
+        );
+        assert!(!numbered.is_empty());
+        assert_ne!(numbered[0].2.trim(), "1.");
     }
 
     #[test]

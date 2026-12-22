@@ -13,6 +13,7 @@ categories = ["command-line-utilities", "multimedia::video"]
 
 [dependencies]
 anyhow = "1"
+base64 = "0.22"
 chrono = "0.4"
 clap = { version = "4", features = ["derive"] }
 futures-util = "0.3"
@@ -30,6 +31,7 @@ serde_json = "1"
 thiserror = "2"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "rt-multi-thread", "time"] }
 tokio-tungstenite = { version = "0.26", features = ["rustls-tls-native-roots"] }
+toml = "0.8"
 yup-oauth2 = { version = "12.1.2", features = ["service-account", "hyper-rustls", "ring"] }
 
 [profile.release]

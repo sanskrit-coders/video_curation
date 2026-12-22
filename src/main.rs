@@ -16,6 +16,10 @@ use video_curation::ffmpeg_ops::{
 use video_curation::projects::rgveda::RgvedaRepo;
 use video_curation::srt::{merge_chunk_cues, parse_srt, write_srt, SubtitleChunk};
 use video_curation::studio_cdp::{configure_youtube_studio, StudioSetupOptions, DEFAULT_CDP_URL};
+use video_curation::tts_deck::{
+    audit_audio_pronunciation, build_deck, synthesize_gemini_tts, AudioAuditOptions, TtsGenOptions,
+    DEFAULT_AUDIT_MODEL, DEFAULT_TTS_LANG, DEFAULT_TTS_MODEL, DEFAULT_TTS_VOICE,
+};
 use video_curation::youtube_client::{prepend_agent_attribution, Channel, YtVideo};
 
 #[derive(Parser)]
@@ -142,6 +146,63 @@ enum Commands {
         duration: f64,
         #[arg(long, default_value_t = 24000)]
         sample_rate: u32,
+    },
+    /// Generate a cleaned 24kHz WAV voiceover via Gemini TTS (with key rotation & optional chime)
+    TtsGen {
+        #[arg(long, conflicts_with = "text_file")]
+        text: Option<String>,
+        #[arg(long)]
+        text_file: Option<PathBuf>,
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(long, default_value = DEFAULT_TTS_MODEL)]
+        model: String,
+        #[arg(long, default_value = DEFAULT_TTS_LANG)]
+        language_code: String,
+        #[arg(long, default_value = DEFAULT_TTS_VOICE)]
+        voice: String,
+        #[arg(long)]
+        with_chime: bool,
+        #[arg(long)]
+        chime_wav: Option<PathBuf>,
+        #[arg(long, default_value_t = 30)]
+        lead_ms: u32,
+        #[arg(long, default_value_t = 60)]
+        gap_ms: u32,
+        #[arg(long, default_value_t = 15)]
+        fade_ms: u32,
+        #[arg(long, default_value_t = -42.0)]
+        silence_db: f64,
+        #[arg(long)]
+        verify_accent: bool,
+        #[arg(long)]
+        tokens_file: Option<PathBuf>,
+    },
+    /// Transcribe & audit Indic/Sanskrit pronunciation in an audio or video file via Gemini
+    AudioAudit {
+        #[arg(long)]
+        input: PathBuf,
+        #[arg(long, default_value = DEFAULT_AUDIT_MODEL)]
+        model: String,
+        #[arg(long, default_value = "Listen carefully to this voiceover audio. Transcribe what is spoken and flag ANY mispronounced, garbled, cut-off, or awkward words (especially Sanskrit/Tamil/Indic terms). Output concise bullet points.")]
+        prompt: String,
+        #[arg(long)]
+        tokens_file: Option<PathBuf>,
+    },
+    /// Build a complete slide+TTS/video-clip MP4 and validated SRT from a JSON deck manifest
+    DeckBuild {
+        #[arg(long)]
+        manifest: PathBuf,
+        #[arg(long)]
+        work_dir: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(long)]
+        srt: Option<PathBuf>,
+        #[arg(long)]
+        tokens_file: Option<PathBuf>,
+        #[arg(long)]
+        force_tts: bool,
     },
     /// Record an unlocked Android phone screen via ADB with optional scroll steps
     PhoneRecord {
@@ -290,7 +351,7 @@ enum VideosCmd {
         #[arg(long)]
         video_id: String,
     },
-    /// Update title/description/tags of an existing video (preserving other snippet fields)
+    /// Update title/description/tags or schedule/privacy of an existing video
     Update {
         #[arg(long)]
         video_id: String,
@@ -302,6 +363,12 @@ enum VideosCmd {
         description_file: Option<PathBuf>,
         #[arg(long, value_delimiter = ',')]
         tags: Option<Vec<String>>,
+        #[arg(long)]
+        privacy: Option<String>,
+        #[arg(long, conflicts_with = "publish_in_hours", help = "RFC3339 timestamp to schedule publish (forces privacy=private)")]
+        publish_at: Option<String>,
+        #[arg(long, help = "Schedule publish N hours from now (forces privacy=private)")]
+        publish_in_hours: Option<i64>,
         #[arg(long)]
         dry_run: bool,
     },
@@ -621,9 +688,14 @@ async fn main() -> Result<()> {
                     description,
                     description_file,
                     tags,
+                    privacy,
+                    publish_at,
+                    publish_in_hours,
                     dry_run,
                 } => {
                     let mut vid = YtVideo::from_id(&ch.hub, &video_id).await?;
+                    let has_snippet_change =
+                        title.is_some() || description.is_some() || description_file.is_some() || tags.is_some();
                     if let Some(t) = title {
                         vid.title = Some(t);
                     }
@@ -640,11 +712,41 @@ async fn main() -> Result<()> {
                     if let Some(t) = tags {
                         vid.tags = if t.is_empty() { None } else { Some(t) };
                     }
+                    let resolved_publish_at = match (publish_at, publish_in_hours) {
+                        (Some(ts), _) => Some(ts),
+                        (None, Some(hrs)) => {
+                            let dt = chrono::Utc::now() + chrono::Duration::hours(hrs);
+                            Some(dt.to_rfc3339())
+                        }
+                        (None, None) => None,
+                    };
+                    let has_status_change = privacy.is_some() || resolved_publish_at.is_some();
+                    if let Some(ts) = resolved_publish_at {
+                        vid.publish_at = Some(ts);
+                        vid.privacy = "private".to_string();
+                    } else if let Some(p) = privacy {
+                        vid.privacy = p;
+                    }
                     if dry_run {
                         println!("[DRY-RUN] Would update {video_id} -> {}", serde_json::to_string_pretty(&vid)?);
                     } else {
-                        let updated = vid.sync_metadata_to_youtube(&ch.hub).await?;
-                        println!("Updated video id={} title={:?}", updated.id.as_deref().unwrap_or(&video_id), updated.snippet.and_then(|s| s.title));
+                        if has_snippet_change || !has_status_change {
+                            let updated = vid.sync_metadata_to_youtube(&ch.hub).await?;
+                            println!(
+                                "Updated video snippet id={} title={:?}",
+                                updated.id.as_deref().unwrap_or(&video_id),
+                                updated.snippet.and_then(|s| s.title)
+                            );
+                        }
+                        if has_status_change {
+                            let updated = vid.set_youtube_privacy(&ch.hub).await?;
+                            println!(
+                                "Updated video status id={} privacy={:?} publish_at={:?}",
+                                updated.id.as_deref().unwrap_or(&video_id),
+                                updated.status.as_ref().and_then(|s| s.privacy_status.clone()),
+                                updated.status.as_ref().and_then(|s| s.publish_at)
+                            );
+                        }
                     }
                 }
                 VideosCmd::Upload {
@@ -924,6 +1026,81 @@ async fn main() -> Result<()> {
         } => {
             generate_chime_wav(&output, duration, sample_rate)?;
             println!("Generated chime WAV -> {}", output.display());
+        }
+        Commands::TtsGen {
+            text,
+            text_file,
+            output,
+            model,
+            language_code,
+            voice,
+            with_chime,
+            chime_wav,
+            lead_ms,
+            gap_ms,
+            fade_ms,
+            silence_db,
+            verify_accent,
+            tokens_file,
+        } => {
+            let content = match (text, text_file) {
+                (Some(t), _) => t,
+                (None, Some(p)) => std::fs::read_to_string(&p)
+                    .with_context(|| format!("Reading {}", p.display()))?,
+                (None, None) => anyhow::bail!("Provide either --text or --text-file"),
+            };
+            let key_used = synthesize_gemini_tts(&TtsGenOptions {
+                text: content,
+                output: output.clone(),
+                model,
+                language_code,
+                voice_name: voice,
+                with_chime,
+                chime_wav,
+                lead_ms,
+                gap_ms,
+                fade_ms,
+                silence_db,
+                verify_accent,
+                tokens_path: tokens_file,
+                ..Default::default()
+            })
+            .await?;
+            println!("Generated TTS WAV via {key_used} -> {}", output.display());
+        }
+        Commands::AudioAudit {
+            input,
+            model,
+            prompt,
+            tokens_file,
+        } => {
+            let (report, key_used) = audit_audio_pronunciation(&AudioAuditOptions {
+                input,
+                model,
+                prompt,
+                tokens_path: tokens_file,
+            })
+            .await?;
+            println!("Audio audit via {key_used}:\n{report}");
+        }
+        Commands::DeckBuild {
+            manifest,
+            work_dir,
+            output,
+            srt,
+            tokens_file,
+            force_tts,
+        } => {
+            let summary = build_deck(
+                &manifest,
+                &work_dir,
+                &output,
+                srt.as_deref(),
+                tokens_file.as_deref(),
+                force_tts,
+            )
+            .await?;
+            println!("{}", serde_json::to_string_pretty(&summary)?);
         }
         Commands::PhoneRecord {
             output,
