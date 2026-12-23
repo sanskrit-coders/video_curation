@@ -251,7 +251,7 @@ pub fn run_archive_upgrade(opts: &UpgradeOptions) -> Result<UpgradeSummary> {
                 selected.len(),
             );
             summary.failed += 1;
-            if err_tail.contains("Sign in to confirm you") || err_tail.contains("rate-limited") {
+            if err_tail.contains("not a bot") || err_tail.contains("rate-limited") {
                 eprintln!("Stopping pass early on YouTube bot-wall / rate-limit.");
                 break;
             }
@@ -296,6 +296,10 @@ pub fn run_archive_upgrade(opts: &UpgradeOptions) -> Result<UpgradeSummary> {
                 err_tail.lines().last().unwrap_or("unknown error")
             );
             summary.failed += 1;
+            if err_tail.contains("bucket_tasks_queued") || err_tail.contains("global_limit") {
+                eprintln!("Stopping pass early on Archive.org task-queue rate limit.");
+                break;
+            }
             continue;
         }
 
