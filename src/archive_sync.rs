@@ -86,7 +86,7 @@ impl YtMapRow {
         if self.yt_id.is_empty() || self.archive_file.is_empty() {
             return false;
         }
-        self.map_source != target_source && self.map_source != "manual-local-master"
+        self.map_source != target_source && !self.map_source.contains("local-master")
     }
 }
 
