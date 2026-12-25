@@ -721,12 +721,7 @@ async fn main() -> Result<()> {
                         (None, None) => None,
                     };
                     let has_status_change = privacy.is_some() || resolved_publish_at.is_some();
-                    if let Some(ts) = resolved_publish_at {
-                        vid.publish_at = Some(ts);
-                        vid.privacy = "private".to_string();
-                    } else if let Some(p) = privacy {
-                        vid.privacy = p;
-                    }
+                    vid.apply_status_update(privacy, resolved_publish_at);
                     if dry_run {
                         println!("[DRY-RUN] Would update {video_id} -> {}", serde_json::to_string_pretty(&vid)?);
                     } else {

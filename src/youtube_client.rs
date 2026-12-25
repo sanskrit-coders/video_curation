@@ -283,6 +283,16 @@ impl YtVideo {
         Ok(updated)
     }
 
+    pub fn apply_status_update(&mut self, privacy: Option<String>, publish_at: Option<String>) {
+        if let Some(ts) = publish_at {
+            self.publish_at = Some(ts);
+            self.privacy = "private".to_string();
+        } else if let Some(p) = privacy {
+            self.publish_at = None;
+            self.privacy = p;
+        }
+    }
+
     pub async fn delete(&self, hub: &YouTubeHub) -> Result<()> {
         let id = self
             .id
@@ -1028,5 +1038,23 @@ mod tests {
         );
         assert!(format_agent_attribution("Antigravity", "x").is_err());
         assert!(format_agent_attribution("OpenCode", "x").is_err());
+    }
+
+    #[test]
+    fn test_apply_status_update_clears_publish_at_on_explicit_privacy() {
+        let mut vid = YtVideo {
+            id: Some("U00tCrRcXTc".into()),
+            privacy: "private".into(),
+            publish_at: Some("2026-12-25T14:55:27+00:00".into()),
+            ..Default::default()
+        };
+
+        vid.apply_status_update(Some("public".into()), None);
+        assert_eq!(vid.privacy, "public");
+        assert_eq!(vid.publish_at, None);
+
+        vid.apply_status_update(Some("public".into()), Some("2026-12-26T00:00:00Z".into()));
+        assert_eq!(vid.privacy, "private");
+        assert_eq!(vid.publish_at.as_deref(), Some("2026-12-26T00:00:00Z"));
     }
 }
