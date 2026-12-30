@@ -116,6 +116,22 @@ pub fn split_long_cue(
         grouped.push(cur);
     }
 
+    // Avoid unreadable flash cues (< 1.2s or < 14 chars) by merging tiny trailing fragments back.
+    while grouped.len() >= 2 {
+        let total_chars_now: usize = grouped.iter().map(|g| g.chars().count().max(1)).sum();
+        let last_chars = grouped.last().map(|g| g.chars().count()).unwrap_or(0);
+        let dur_now = (end - start).max(0.2);
+        let last_dur = dur_now * (last_chars as f64) / (total_chars_now.max(1) as f64);
+        if last_dur < 1.2 || last_chars < 14 {
+            let tail = grouped.pop().unwrap();
+            let prev = grouped.last_mut().unwrap();
+            prev.push(' ');
+            prev.push_str(&tail);
+        } else {
+            break;
+        }
+    }
+
     let total_chars: usize = grouped.iter().map(|g| g.chars().count().max(1)).sum();
     let dur = (end - start).max(0.2);
     let mut out = Vec::with_capacity(grouped.len());
@@ -137,12 +153,20 @@ fn split_keeping_punct(re: &Regex, text: &str) -> Vec<String> {
         // Keep punctuation character (first char of match) with left segment.
         let split_at = text[m.start()..].chars().next().map(|c| m.start() + c.len_utf8()).unwrap_or(m.start());
         let seg = text[last..split_at].trim();
-        // Do not split on leading numbering like "1. " or "2. " or abbreviations like "cf. ".
+        // Do not split on leading numbering ("1. "), abbreviations ("cf. "), or initials ("P.B.", "K.S.").
+        let last_tok = seg.split_whitespace().last().unwrap_or("");
+        let is_initial = last_tok.ends_with('.')
+            && last_tok.len() <= 5
+            && last_tok
+                .split('.')
+                .filter(|p| !p.is_empty())
+                .all(|p| p.len() == 1 && p.chars().all(|c| c.is_ascii_alphabetic()));
         let is_short_num_or_abbr = seg.ends_with('.')
             && (seg.len() <= 4 && seg[..seg.len() - 1].chars().all(|c| c.is_ascii_digit())
                 || seg.eq_ignore_ascii_case("cf.")
                 || seg.eq_ignore_ascii_case("e.g.")
-                || seg.eq_ignore_ascii_case("i.e."));
+                || seg.eq_ignore_ascii_case("i.e.")
+                || is_initial);
         if is_short_num_or_abbr {
             continue;
         }
@@ -354,6 +378,16 @@ mod tests {
         );
         assert!(!numbered.is_empty());
         assert_ne!(numbered[0].2.trim(), "1.");
+
+        let initials = split_long_cue(
+            0.0,
+            10.0,
+            "Biographies trace the rupture to when P.B. Rangacharya visited Pamidipadu, right?",
+            65,
+            7.0,
+        );
+        assert!(!initials.iter().any(|c| c.2.ends_with("P.B.")));
+        assert!(!initials.iter().any(|c| (c.1 - c.0) < 1.2));
     }
 
     #[test]

@@ -28,7 +28,7 @@ pub const IMPORT_MISMATCH_ERRORS: &[&str] = &[
 pub struct StudioSetupOptions {
     pub video_id: String,
     pub import_from: String,
-    pub playlist_name: String,
+    pub playlist_names: Vec<String>,
     pub replace_existing: bool,
     pub keep_headed: bool,
     pub cdp_url: String,
@@ -481,49 +481,56 @@ async fn clear_existing_elements(sess: &mut CdpSession) -> Result<()> {
     Ok(())
 }
 
-async fn add_fallback_elements(sess: &mut CdpSession, playlist_name: &str) -> Result<()> {
-    if !playlist_name.is_empty() {
-        let opened_pl = sess
-            .eval_js(
-                r#"(() => {
-                  const elBtn = findVisibleByText('Element', false)[0];
-                  if (!elBtn) return false;
-                  elBtn.click();
-                  return true;
-                })()"#,
-            )
-            .await?
-            .as_bool()
-            .unwrap_or(false);
-        if opened_pl {
-            tokio::time::sleep(Duration::from_millis(800)).await;
-            let _ = sess
+async fn add_fallback_elements(sess: &mut CdpSession, playlist_names: &[String]) -> Result<()> {
+    let non_empty: Vec<&str> = playlist_names
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !non_empty.is_empty() {
+        for playlist_name in &non_empty {
+            let opened_pl = sess
                 .eval_js(
                     r#"(() => {
-                      const opt = findVisibleByText('Playlist', true)[0];
-                      if (opt) opt.click();
+                      const elBtn = findVisibleByText('Element', false)[0];
+                      if (!elBtn) return false;
+                      elBtn.click();
+                      return true;
                     })()"#,
                 )
-                .await?;
-            tokio::time::sleep(Duration::from_millis(2000)).await;
-            let pl_lit = serde_json::to_string(playlist_name)?;
-            let picked = sess
-                .eval_js(&format!(
-                    r#"(() => {{
-                      const dlgs = visibleAll('tp-yt-paper-dialog');
-                      const dlg = dlgs[dlgs.length - 1] || document;
-                      const item = findVisibleByText({pl_lit}, false, dlg)[0];
-                      if (item) {{ item.click(); return true; }}
-                      return false;
-                    }})()"#
-                ))
                 .await?
                 .as_bool()
                 .unwrap_or(false);
-            if !picked {
-                close_picker_dialog(sess).await?;
-            } else {
-                tokio::time::sleep(Duration::from_millis(1500)).await;
+            if opened_pl {
+                tokio::time::sleep(Duration::from_millis(800)).await;
+                let _ = sess
+                    .eval_js(
+                        r#"(() => {
+                          const opt = findVisibleByText('Playlist', true)[0];
+                          if (opt) opt.click();
+                        })()"#,
+                    )
+                    .await?;
+                tokio::time::sleep(Duration::from_millis(2000)).await;
+                let pl_lit = serde_json::to_string(playlist_name)?;
+                let picked = sess
+                    .eval_js(&format!(
+                        r#"(() => {{
+                          const dlgs = visibleAll('tp-yt-paper-dialog');
+                          const dlg = dlgs[dlgs.length - 1] || document;
+                          const item = findVisibleByText({pl_lit}, false, dlg)[0];
+                          if (item) {{ item.click(); return true; }}
+                          return false;
+                        }})()"#
+                    ))
+                    .await?
+                    .as_bool()
+                    .unwrap_or(false);
+                if !picked {
+                    close_picker_dialog(sess).await?;
+                } else {
+                    tokio::time::sleep(Duration::from_millis(1500)).await;
+                }
             }
         }
     } else {
@@ -594,7 +601,7 @@ async fn configure_endscreen(
     sess: &mut CdpSession,
     video_id: &str,
     import_from: &str,
-    playlist_name: &str,
+    playlist_names: &[String],
     replace_existing: bool,
 ) -> Result<String> {
     let edit_url = format!("https://studio.youtube.com/video/{video_id}/edit");
@@ -657,7 +664,7 @@ async fn configure_endscreen(
     }
 
     let mut imported = false;
-    if has_import {
+    if has_import && !import_from.trim().is_empty() {
         let _ = sess
             .eval_js(
                 r#"(() => {
@@ -781,7 +788,7 @@ async fn configure_endscreen(
     }
 
     if !imported {
-        add_fallback_elements(sess, playlist_name).await?;
+        add_fallback_elements(sess, playlist_names).await?;
     }
 
     let saved = sess
@@ -803,10 +810,15 @@ async fn configure_endscreen(
 
     if saved {
         tokio::time::sleep(Duration::from_secs(3)).await;
+        let non_empty: Vec<&str> = playlist_names
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect();
         Ok(if imported {
             "imported & saved".into()
-        } else if !playlist_name.is_empty() {
-            format!("fallback Playlist({playlist_name}) + Subscribe saved")
+        } else if !non_empty.is_empty() {
+            format!("fallback Playlist({}) + Subscribe saved", non_empty.join(", "))
         } else {
             "fallback Video + Subscribe saved".into()
         })
@@ -832,7 +844,7 @@ pub async fn configure_youtube_studio(opts: &StudioSetupOptions) -> Result<Studi
             &mut sess,
             &opts.video_id,
             &opts.import_from,
-            &opts.playlist_name,
+            &opts.playlist_names,
             opts.replace_existing,
         )
         .await?;

@@ -413,8 +413,8 @@ enum VideosCmd {
         video_id: String,
         #[arg(long, default_value = "3D5bz6DAuXo")]
         import_from: String,
-        #[arg(long, default_value = "", help = "Fallback playlist title (e.g. 'tenkalai vaDakalai') on aspect-ratio mismatch")]
-        playlist_name: String,
+        #[arg(long = "playlist-name", help = "Repeatable fallback playlist title(s) (e.g. 'tenkalai vaDakalai') added alongside Subscribe")]
+        playlist_name: Vec<String>,
         #[arg(long)]
         replace_existing: bool,
         #[arg(long)]
@@ -650,7 +650,7 @@ async fn main() -> Result<()> {
             let res = configure_youtube_studio(&StudioSetupOptions {
                 video_id,
                 import_from,
-                playlist_name,
+                playlist_names: playlist_name,
                 replace_existing,
                 keep_headed,
                 cdp_url,
@@ -1002,7 +1002,15 @@ async fn main() -> Result<()> {
                 let raw = std::fs::read_to_string(&file)
                     .with_context(|| format!("Reading {}", file.display()))?;
                 let cues = parse_srt(&raw)?;
-                println!("Valid SRT: {} cue(s) in {}", cues.len(), file.display());
+                let short_cues = cues.iter().filter(|c| (c.end_secs - c.start_secs) < 1.2).count();
+                let long_cues = cues.iter().filter(|c| c.text.replace('\n', " ").chars().count() > 90).count();
+                println!(
+                    "Valid SRT: {} cue(s) in {} (short<1.2s={}, long>90ch={})",
+                    cues.len(),
+                    file.display(),
+                    short_cues,
+                    long_cues
+                );
             }
         },
         Commands::TtsClean {
