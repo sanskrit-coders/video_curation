@@ -7,7 +7,10 @@ use video_curation::archive_sync::{
     default_cookies_path, default_yt_map_path, run_archive_upgrade, UpgradeOptions,
     DEFAULT_ARCHIVE_ITEM,
 };
-use video_curation::auth::{default_client_secret_path, default_token_path, DEFAULT_SCOPE_FORCE_SSL};
+use video_curation::auth::{
+    consent_to_authorized_user, default_client_secret_path, default_token_path,
+    DEFAULT_PERSONAL_TOKEN_REL, DEFAULT_SCOPE_FORCE_SSL, PERSONAL_SCOPES,
+};
 use video_curation::ffmpeg_ops::{
     adb_record_screen, clean_tts_audio, concat_videos, generate_chime_wav, probe_media,
     render_redacted_overlay, render_slide_clip, AdbScrollStep, ConcatClipSpec, RedactRect,
@@ -40,8 +43,12 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Run interactive OAuth 2.0 consent (youtube.force-ssl) and verify channel access
-    Auth,
+    /// Run interactive OAuth 2.0 consent (writes self-contained authorized_user JSON)
+    Auth {
+        /// Consent all personal Google API scopes into personal_tokens.json + youtube_tokens.json
+        #[arg(long)]
+        all_personal: bool,
+    },
     /// Print authenticated channel info
     Whoami {
         #[arg(long)]
@@ -492,10 +499,31 @@ async fn main() -> Result<()> {
     let sa = cli.service_account.as_deref();
 
     match cli.command {
-        Commands::Auth => {
+        Commands::Auth { all_personal } => {
             println!("Client secret: {}", client_secret.display());
-            println!("Token cache:   {}", token_file.display());
-            println!("Scope:         {DEFAULT_SCOPE_FORCE_SSL}");
+            println!("Token output:  {}", token_file.display());
+            let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+            let personal_path = token_file
+                .parent()
+                .map(|p| p.join("personal_tokens.json"))
+                .unwrap_or_else(|| PathBuf::from(&home).join(DEFAULT_PERSONAL_TOKEN_REL));
+            if all_personal {
+                println!("Scopes:        {} personal scopes -> {}", PERSONAL_SCOPES.len(), personal_path.display());
+                consent_to_authorized_user(
+                    &client_secret,
+                    &[personal_path.as_path(), token_file.as_path()],
+                    PERSONAL_SCOPES,
+                )
+                .await?;
+            } else {
+                println!("Scope:         {DEFAULT_SCOPE_FORCE_SSL}");
+                consent_to_authorized_user(
+                    &client_secret,
+                    &[token_file.as_path()],
+                    &[DEFAULT_SCOPE_FORCE_SSL],
+                )
+                .await?;
+            }
             let ch = Channel::connect(sa, Some(&token_file), Some(&client_secret)).await?;
             println!(
                 "Authorized channel: {} ({}) [id={}]",

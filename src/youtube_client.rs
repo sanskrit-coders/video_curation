@@ -652,7 +652,7 @@ impl Channel {
         token_file_path: Option<&Path>,
         client_secret_file: Option<&Path>,
     ) -> Result<Self> {
-        let (hub, _auth) =
+        let (mut hub, _auth) =
             build_youtube_hub(service_account_file, token_file_path, client_secret_file).await?;
         let parts = vec![
             "id".to_string(),
@@ -660,13 +660,49 @@ impl Channel {
             "contentDetails".to_string(),
             "statistics".to_string(),
         ];
-        let (_, resp) = hub
+        let resp = match hub
             .channels()
             .list(&parts)
             .mine(true)
             .add_scope(DEFAULT_SCOPE_FORCE_SSL)
             .doit()
-            .await?;
+            .await
+        {
+            Ok((_, r)) => r,
+            Err(first_err) => {
+                let ext_fallback = client_secret_file
+                    .filter(|p| p.file_name().and_then(|n| n.to_str()) == Some("ocr_app_oauth.json"))
+                    .and_then(|p| p.parent().map(|dir| dir.join("ocr_app_oauth_external.json")))
+                    .filter(|p| p.exists());
+                if let Some(ext_cs) = ext_fallback {
+                    let (ext_hub, _) = build_youtube_hub(
+                        service_account_file,
+                        token_file_path,
+                        Some(ext_cs.as_path()),
+                    )
+                    .await?;
+                    match ext_hub
+                        .channels()
+                        .list(&parts)
+                        .mine(true)
+                        .add_scope(DEFAULT_SCOPE_FORCE_SSL)
+                        .doit()
+                        .await
+                    {
+                        Ok((_, r)) => {
+                            eprintln!(
+                                "Note: youtube_tokens.json matched legacy ocr_app_oauth_external.json; run `video_curation auth --all-personal` to migrate to Personal-mode ocr_app_oauth.json."
+                            );
+                            hub = ext_hub;
+                            r
+                        }
+                        Err(_) => return Err(first_err.into()),
+                    }
+                } else {
+                    return Err(first_err.into());
+                }
+            }
+        };
         let items = resp.items.unwrap_or_default();
         let ch = items
             .first()
